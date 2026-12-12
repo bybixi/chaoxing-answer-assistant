@@ -203,6 +203,7 @@ docs/technical-design.md   # 技术设计文档
 ## 鸣谢
 - 感谢DeepSeek与GLM，是这两个模型共同构建了这个项目。
 - 以及WorkBuddy送的免费积分。
+- 感谢 Google Antigravity 协助完成了全面 Bug 审计修复、内置提示词重构、深浅色 UI 与图标设计，以及视频连播助手集成。
 
 ## 许可与免责
 
