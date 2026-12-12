@@ -1,27 +1,40 @@
 import { isRetryableError, withRetry } from '../../scheduler';
 
+function isTimeoutError(err: unknown): boolean {
+  const name =
+    typeof err === 'object' && err !== null && 'name' in err
+      ? String((err as { name: unknown }).name)
+      : '';
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const msg = String((err as Error)?.message ?? err);
+  return /timed?\s*out|aborted/i.test(msg);
+}
+
 /**
  * AI 请求的退避重试封装。
  *
- * 为什么必须独立成模块：`solveQuestion` 直接 import 了 WXT 的 `#imports`（storage），
- * 在 vitest 里无法加载；把重试语义抽到这里，就能用纯逻辑单测覆盖
- * （见 tests/request.spec.ts）。
- *
- * 背景（真实缺陷）：早期实现把 HTTP 错误在 solveQuestion 里直接吞成
- * `answer:null`，而调度器的 withRetry 只对 **throw** 生效 —— 于是一次 429 限流
- * 就永久留空该题，`settings.retries` 完全没起作用。
+ * 注意：429 / 5xx 等瞬时错误完整使用 retries 次数；
+ * 但超时类错误（90s）最多只重试 1 次，避免单个卡死连接被放大成 4×90s 干等。
  */
 export async function requestWithRetry<T>(
   fn: () => Promise<T>,
   retries: number,
   baseDelayMs = 1000,
 ): Promise<T> {
+  let timeoutAttempts = 0;
   return withRetry(fn, {
     retries: Math.max(0, retries),
     baseDelayMs,
-    shouldRetry: isRetryableError,
+    shouldRetry: (err) => {
+      if (!isRetryableError(err)) return false;
+      if (isTimeoutError(err)) {
+        if (timeoutAttempts >= 1) return false;
+        timeoutAttempts += 1;
+      }
+      return true;
+    },
   });
 }
 
-/** 单次 AI 请求的超时上限：思考模式单题可达 60s+，给足余量 */
-export const AI_TIMEOUT_MS = 120_000;
+/** 单次 AI 请求的超时上限：兼顾思考模式推理耗时与卡死熔断 */
+export const AI_TIMEOUT_MS = 90_000;

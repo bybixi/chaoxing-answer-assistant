@@ -4,9 +4,9 @@
 >
 > [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-📦 **直接下载安装包**（无需构建）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-v1.1.0-chrome.zip` → 解压后在 `chrome://extensions` 里「加载已解压的扩展程序」。
+📦 **直接下载安装包**（无需构建）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-v1.1.1-chrome.zip` → 解压后在 `chrome://extensions` 里「加载已解压的扩展程序」。
 
-📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v1.1.0**）。
+📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v1.1.1**）。
 
 - 安装前请务必打开浏览器的**开发者模式**，否则可能**无法加载**该扩展程序。
 
@@ -66,7 +66,7 @@
 
 ### 方式 A：直接下载发布包（推荐）
 
-去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-v1.1.0-chrome.zip`，解压到任意固定文件夹，然后跳到下面「2. 加载」。
+去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-v1.1.1-chrome.zip`，解压到任意固定文件夹，然后跳到下面「2. 加载」。
 
 > ⚠️ 发布包**不含固定公钥**，扩展 ID 由加载目录决定 → **更换文件夹会丢失已保存的配置**。需要固定 ID 见 FAQ；换机/重装可用设置页的导出/导入配置。
 
@@ -77,7 +77,7 @@
 npm install
 
 npm run dev      # 开发模式（输出 .output/chrome-mv3，带热更新）
-npm test         # 单元测试与 happy-dom DOM 回归测试（14 个文件 81 个用例）
+npm test         # 单元测试与 happy-dom DOM 回归测试（14 个文件 82 个用例）
 npm run build    # 生产构建
 npm run zip      # 打包发布 zip
 ```

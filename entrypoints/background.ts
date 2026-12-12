@@ -214,18 +214,33 @@ export default defineBackground(() => {
     await broadcast(stopTabId);
   };
 
-  /** 全部采集完成后：并发求解 → 进入回填阶段（支持 SW 重启后幂等续算） */
+  /** 全部采集完成后：并发求解 → 进入回填阶段（支持 SW 重启后幂等续算 + 20s 心跳保活） */
   const solveAll = async () => {
     if (solving || !run.active) return;
     solving = true;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
       run.phase = 'solve';
       const allList = run.order.map((qid) => questions.get(qid)!).filter(Boolean);
       const pending = allList.filter((q) => !answers.has(q.id));
+      run.cursor = answers.size;
       run.message = `并发求解中（${answers.size}/${allList.length}）…`;
       await broadcast();
 
       if (pending.length > 0) {
+        const startedAt = Date.now();
+        // ★ MV3 SW 空闲 30 秒会被回收（挂起中的 fetch 不算活跃事件）：
+        //   每 20 秒触发一次扩展 API 心跳 + 刷新已等待秒数，保活并防止用户误以为卡死。
+        heartbeat = setInterval(() => {
+          void browser.runtime.getPlatformInfo?.().catch(() => {});
+          if (run.active && run.phase === 'solve') {
+            const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+            run.cursor = answers.size;
+            run.message = `并发求解中（${answers.size}/${allList.length} · 已等待 ${elapsedSec}s）…`;
+            void broadcast();
+          }
+        }, 20_000);
+
         const s = await getSettings();
         // ★ retries 设 0：solveQuestion 内部已经通过 requestWithRetry 按 s.retries 做过退避重试，避免双重重试叠加
         scheduler = new Scheduler<SolveResult>({
@@ -252,6 +267,7 @@ export default defineBackground(() => {
               addNote(`第${q?.index ?? '?'}题：${result.note}`);
             }
             if (run.active && run.phase === 'solve') {
+              run.cursor = answers.size;
               run.message = `并发求解中（${answers.size}/${allList.length}）…`;
               await broadcast();
             }
@@ -262,6 +278,7 @@ export default defineBackground(() => {
             addNote(`第${q?.index ?? '?'}题求解失败：${error}`);
             run.failed += 1;
             if (run.active && run.phase === 'solve') {
+              run.cursor = answers.size;
               run.message = `并发求解中（${answers.size}/${allList.length}）：${error}`;
               await broadcast();
             }
@@ -282,6 +299,7 @@ export default defineBackground(() => {
       await broadcast();
       await sendWork({ cmd: 'FILL', cursor: 0 });
     } finally {
+      if (heartbeat !== undefined) clearInterval(heartbeat);
       solving = false;
     }
   };

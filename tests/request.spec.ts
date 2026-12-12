@@ -78,4 +78,12 @@ describe('requestWithRetry', () => {
     await expect(requestWithRetry(fn, 3, 1)).rejects.toThrow('400');
     expect(fn).toHaveBeenCalledTimes(1);
   });
+
+  it('连续超时错误即使 retries=3 也最多只重试 1 次（防止 4×90s 干等）', async () => {
+    const fn = vi.fn(async () => {
+      throw new DOMException('signal timed out', 'TimeoutError');
+    });
+    await expect(requestWithRetry(fn, 3, 1)).rejects.toThrow('timed out');
+    expect(fn).toHaveBeenCalledTimes(2); // 首次 + 最多 1 次重试
+  });
 });

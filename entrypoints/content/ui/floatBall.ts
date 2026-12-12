@@ -701,6 +701,7 @@ export function startShell(): void {
   let wasBusy = false;
   let quizBusy = false;
   let videoBusy = false;
+  let solvePollTimer: number | undefined;
   let currentVideoRate = 1.5;
   let currentVideoMuted = true;
   let activePane: 'quiz' | 'video' = isStudyPage() ? 'video' : 'quiz';
@@ -870,17 +871,34 @@ export function startShell(): void {
       phaseEl.className = `phase-badge ${cls}`.trim();
     }
 
-    // 进度百分比：优先按已处理题数（done+empty+failed），collect 阶段按 cursor 推进
+    // 进度百分比：优先按已回填数，collect/solve 阶段同步按 cursor 推进（不再在求解阶段显示 0/N）
     const processed = s.done + s.empty + s.failed;
-    const ratio =
-      s.total > 0
-        ? Math.min(1, Math.max(0, (processed > 0 ? processed : s.phase === 'collect' ? s.cursor : 0) / s.total))
-        : 0;
+    const activeCount =
+      processed > 0
+        ? processed
+        : s.phase === 'collect' || s.phase === 'solve'
+          ? s.cursor
+          : 0;
+    const ratio = s.total > 0 ? Math.min(1, Math.max(0, activeCount / s.total)) : 0;
     const pct = Math.round(ratio * 100);
-    setText('zd-prog-pct', s.total > 0 ? `${processed}/${s.total} · ${pct}%` : `${pct}%`);
+    setText('zd-prog-pct', s.total > 0 ? `${activeCount}/${s.total} · ${pct}%` : `${pct}%`);
     const fillEl = shadow.querySelector('#zd-prog-fill') as HTMLElement | null;
     if (fillEl) fillEl.style.width = `${pct}%`;
     ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
+
+    // ★ 求解期间每 15 秒轻查一次 QUERY_STATE：即使 SW 被浏览器意外回收，也能自动唤醒续算剩余题目
+    if (s.active && s.phase === 'solve') {
+      if (solvePollTimer === undefined) {
+        solvePollTimer = window.setInterval(() => {
+          void sendToBackground('QUERY_STATE', undefined)
+            .then((r) => render((r as { state: RunState | null }).state))
+            .catch(() => {});
+        }, 15_000);
+      }
+    } else if (solvePollTimer !== undefined) {
+      window.clearInterval(solvePollTimer);
+      solvePollTimer = undefined;
+    }
 
     const notesEl = shadow.querySelector('#zd-notes') as HTMLElement | null;
     if (notesEl) {
