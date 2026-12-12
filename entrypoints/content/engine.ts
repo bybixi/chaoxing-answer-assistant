@@ -13,19 +13,16 @@ import { watchForQuestions } from './watcher';
 import { parseAllQuestions } from './parse';
 import { fillAnswer } from './fill';
 import { isExamStylePage } from './parse/exam';
+import { runWholePage, stopWholePage } from './wholePage';
+import { solveCurrentQuestion } from './single';
 
 /**
  * 引擎（work frame）：侦测 → 抓题 → 调度求解 → 回填 → 广播状态。
  *
- * 架构注记：调度器跑在内容脚本（而非 SW），每道题单独发一次 ANSWER_ONE，
- * SW 里的事件因此都是短命的 —— 天然规避「单次事件 5 分钟」上限。
- * 页面刷新会中断本轮，靠超星自身的实时保存兜底。
+ * 若页面在文档就绪后异步渲染出了新版结构化 DOM（isExamStylePage），
+ * 立即将控制权转交给 runWholePage / stopWholePage，避免旧选择器把整卷当成 1 道题。
  */
 export function startEngine(): void {
-  // ★ 结构化答题页（作业页 mooc2/work/dowork、整卷预览页）必须交给新版解析与回填。
-  //   旧引擎的 `.TiMu` 选择器在那些页面上只会命中"整个答题区的外层包裹"，
-  //   把整卷当成 1 道题、且选项全丢 → 全部失败（2026-10-16 真机确认）。
-  //   启动即拦下，避免 autoRun 自动跑一遍无意义的失败流程。
   if (isExamStylePage()) return;
 
   const state: RunState = {
@@ -42,19 +39,32 @@ export function startEngine(): void {
   const local = new Map<string, ParsedQuestion>();
   let scheduler: Scheduler<SolveResult> | null = null;
   let lastQuestions: Question[] = [];
+  let cancelled = false;
 
   const broadcast = () => {
     void sendToBackground('ENGINE_STATE', { ...state }).catch(() => {});
   };
 
   const runOnce = async () => {
+    // 若动态异步加载后变成了结构化页，直接切换走新版整卷就地作答
+    if (isExamStylePage()) {
+      await runWholePage();
+      return;
+    }
     if (scheduler) return; // 已在跑
     const s = await getSettings();
-    if (!s.enabled) return;
+    if (!s.enabled) {
+      state.phase = 'stopped';
+      state.active = false;
+      state.message = '插件已暂停（设置里可开启）';
+      broadcast();
+      return;
+    }
 
-    const questions = lastQuestions.length ? lastQuestions : collectNow();
+    cancelled = false;
+    // 始终重新采集 DOM，避免复用 SPA 换页后失效的旧节点引用
+    const questions = collectNow();
     if (!questions.length) {
-      // ★ 绝不静默返回：用户点了「开始」却毫无变化，是最难排查的一种失败。
       state.phase = 'error';
       state.active = false;
       state.total = 0;
@@ -76,7 +86,7 @@ export function startEngine(): void {
       minGapMs: s.minGapMs,
       maxGapMs: s.maxGapMs,
       maxPerMinute: s.maxPerMinute,
-      retries: s.retries,
+      retries: 1,
     });
 
     const tasks: TaskInput<SolveResult>[] = questions.map((q) => ({
@@ -87,6 +97,7 @@ export function startEngine(): void {
 
     await scheduler.run(tasks, {
       onTaskDone: async (id, result) => {
+        if (cancelled) return;
         const parsed = local.get(id);
         if (!parsed) return;
         if (!result.answer) {
@@ -110,7 +121,7 @@ export function startEngine(): void {
       },
     });
 
-    state.phase = scheduler.isStopped ? 'stopped' : 'done';
+    state.phase = scheduler.isStopped || cancelled ? 'stopped' : 'done';
     state.active = false;
     scheduler = null;
     // 注：调度器现在会 await 钩子，因此这里不再需要"补空"兜底 ——
@@ -133,30 +144,33 @@ export function startEngine(): void {
     return { ok: true };
   });
   onMessage('CMD_STOP', async () => {
+    cancelled = true;
+    stopWholePage();
     scheduler?.stop();
     state.phase = 'stopped';
     state.active = false;
+    state.message = '已停止';
     broadcast();
     return { ok: true };
   });
   onMessage('CMD_RETRY', async () => {
-    // 失败/留空的题重跑一遍（成功的不会重复提交 AI）
-    const retryTargets = lastQuestions.filter((q) => {
-      // 简化：全量重跑，调度器幂等，AI 结果以最后一次为准
-      void q;
-      return true;
-    });
-    void retryTargets;
     void runOnce();
     return { ok: true };
   });
+  onMessage('CMD_SINGLE', async () => solveCurrentQuestion());
   onMessage('QUERY_STATE', async () => ({ state: { ...state } }));
 
   // ── 侦测 ──
-  void sendToBackground('WORK_HELLO', undefined).catch(() => {});
+  void sendToBackground('WORK_HELLO', { mode: 'legacy' }).catch(() => {});
   const signal = { stopped: false };
   watchForQuestions(
     () => {
+      if (isExamStylePage()) {
+        void getSettings().then((s) => {
+          if (s.autoRun && s.enabled) void runWholePage();
+        });
+        return;
+      }
       collectNow();
       broadcast();
       void getSettings().then((s) => {

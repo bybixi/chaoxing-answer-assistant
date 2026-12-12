@@ -25,6 +25,7 @@ tools/*
 !tools/verify-bundle.mjs
 !tools/sync-license.mjs
 !tools/probe-homework.mjs
+!tools/resize-icon.ps1
 
 # 构建时由 tools/sync-license.mjs 从根目录 LICENSE 生成（单一事实来源在根目录）
 public/LICENSE.txt

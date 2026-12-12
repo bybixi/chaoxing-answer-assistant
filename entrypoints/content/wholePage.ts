@@ -13,17 +13,13 @@ import { materializeWholePage } from './materialize';
  * 「整卷铺开」模式：题目全部渲染在同一个页面上，没有答题卡、不能逐题跳转
  * —— 那就**就地作答**，一道题都不用跳转。
  *
- * 这条路径覆盖两种页面，**按 DOM 结构分流**（而不是按 URL）：
- *  - 结构化答题页（`.questionLi[data]` + `.mark_name` + `.answerBg`/`addChoice`）：
- *    整卷预览页、以及**作业页 `mooc2/work/dowork`**（实测与考试页同一套约定）
- *  - 真正的旧版页面（`.TiMu` + 原生 input）
- *
- * 状态广播复用 ENGINE_STATE，经 SW 转发给浮球，界面与逐题模式完全一致。
+ * 注意：这里调用纯求解消息 `ANSWER_ONE`（而不是 `SINGLE_SOLVE`），
+ * 状态广播全权由本模块经 `ENGINE_STATE` 推送给顶层浮球。
  */
 
 let cancelled = false;
 let running = false;
-/** 当前正在跑的调度器：停止时必须真正 stop 掉，否则剩余任务会继续发请求（继续花钱） */
+/** 当前正在跑的调度器：停止时必须真正 stop 掉，否则剩余任务会继续发请求 */
 let activeScheduler: Scheduler<SolveResult> | null = null;
 
 export function stopWholePage(): void {
@@ -31,7 +27,6 @@ export function stopWholePage(): void {
   activeScheduler?.stop();
 }
 
-/** 是否已有整卷任务在跑（防止连点「开始」把计数器冲掉，看起来像卡住） */
 export function isWholePageRunning(): boolean {
   return running;
 }
@@ -49,13 +44,23 @@ export async function runWholePage(): Promise<void> {
 }
 
 async function runWholePageInner(): Promise<void> {
+  const s = await getSettings();
+  if (!s.enabled) {
+    await broadcast({
+      active: false,
+      phase: 'stopped',
+      cursor: 0,
+      total: 0,
+      done: 0,
+      empty: 0,
+      failed: 0,
+      message: '插件已暂停（设置里可开启）',
+      notes: [],
+    });
+    return;
+  }
 
-  // ★ 按 DOM 结构分流，不按 URL —— 作业页 dowork 与考试页共用同一套结构，
-  //   早期只看 URL 导致作业页走了旧解析（整卷被当成 1 道题、全失败）
-  const structured = isExamStylePage();
-
-  // ★ 先滚动催熟：整卷页的题目多为懒渲染，没滚到的部分 DOM 里不存在，
-  //   直接解析就会"漏题"（实测同一份卷子不同时候能解析到 8 / 10 题不等）
+  // ★ 先滚动催熟：整卷页的题目多为懒渲染，没滚到的部分 DOM 里不存在
   await broadcast({
     active: true,
     phase: 'solve',
@@ -67,8 +72,24 @@ async function runWholePageInner(): Promise<void> {
     message: '正在滚动加载整卷题目…',
     notes: [],
   });
-  await materializeWholePage();
+  await materializeWholePage(8000, () => cancelled);
 
+  if (cancelled) {
+    await broadcast({
+      active: false,
+      phase: 'stopped',
+      cursor: 0,
+      total: 0,
+      done: 0,
+      empty: 0,
+      failed: 0,
+      message: '已停止',
+      notes: [],
+    });
+    return;
+  }
+
+  const structured = isExamStylePage();
   const list: ParsedQuestion[] = structured ? parseAllExamQuestions() : parseAllQuestions();
   const declared = structured ? countDeclaredQuestions() : 0;
 
@@ -98,7 +119,6 @@ async function runWholePageInner(): Promise<void> {
     message: `就地作答：解析到 ${list.length} 题，正在并发求解…`,
     notes: [],
   };
-  // 解析到的数量少于侧栏声明 → 明确报出来（这就是"漏题"）
   if (declared > list.length) {
     state.notes = [
       `⚠️ 疑似漏题：只解析到 ${list.length} 题，侧栏显示共 ${declared} 题（可能是懒渲染未加载完）`,
@@ -113,34 +133,26 @@ async function runWholePageInner(): Promise<void> {
   };
   await push();
 
-  const s = await getSettings();
-  if (!s.enabled) {
-    state.active = false;
-    state.phase = 'stopped';
-    await push({ message: '插件已暂停（设置里可开启）' });
-    return;
-  }
-
+  // ★ retries=1（只对跨进程消息瞬断兜底一次），AI 网络重试已在 SW 的 solveQuestion 内完成
   const scheduler = new Scheduler<SolveResult>({
     concurrency: s.concurrency,
     minGapMs: s.minGapMs,
     maxGapMs: s.maxGapMs,
     maxPerMinute: s.maxPerMinute,
-    retries: s.retries,
+    retries: 1,
   });
-  activeScheduler = scheduler; // 记到模块级，stopWholePage() 才能停掉它
+  activeScheduler = scheduler;
 
   const byId = new Map(list.map((p) => [p.data.id, p]));
   const tasks = list.map((p) => ({
     id: p.data.id,
     priority: TYPE_PRIORITY[p.data.type],
-    // 单题求解：SW 负责抓图 + 思考模式作答 + 低置信度复核
-    run: () => sendToBackground('SINGLE_SOLVE', { question: p.data }),
+    // 纯求解消息 ANSWER_ONE：不污染 SW 状态机与广播
+    run: () => sendToBackground('ANSWER_ONE', { question: p.data }),
   }));
 
   await scheduler.run(tasks, {
     onTaskDone: async (id, res) => {
-      // ★ 钩子内任何异常都必须自己吞掉并计数，否则计数永远停在 0，界面看起来像卡死
       try {
         const p = byId.get(id);
         if (!p || cancelled) return;

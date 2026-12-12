@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { validateAnswer, normalizeAnswer } from '../shared/ai/validate';
+import { validateAnswer, normalizeAnswer, isSameAnswer } from '../shared/ai/validate';
 import type { Question } from '../shared/types/question';
 
 const q = (over: Partial<Question>): Question => ({
@@ -73,5 +73,45 @@ describe('normalizeAnswer 畸形输出归一化', () => {
   it('confidence 越界会被夹回 0~1', () => {
     expect(normalizeAnswer({ selections: ['A'], confidence: 5 }, q({})).confidence).toBe(1);
     expect(normalizeAnswer({ selections: ['A'], confidence: -1 }, q({})).confidence).toBe(0);
+  });
+
+  it('多选题兼容大小写、合写 "AC" 与去重', () => {
+    const m = q({ type: 'multiple' });
+    expect(normalizeAnswer({ selections: ['ac'] }, m).selections).toEqual(['A', 'C']);
+    expect(normalizeAnswer({ selections: ['a', 'A', 'b.'] }, m).selections).toEqual(['A', 'B']);
+  });
+
+  it('单空填空题含逗号（如 "3,000"）不会被错误拆分', () => {
+    const b1 = q({ type: 'blank', blankCount: 1 });
+    expect(normalizeAnswer({ answer: '3,000' }, b1).blanks).toEqual(['3,000']);
+  });
+
+  it('判断题按选项文本顺序识别倒序 A=错 / B=对', () => {
+    const j = q({
+      type: 'judge',
+      options: [
+        { key: 'A', text: '错', imgUrls: [] },
+        { key: 'B', text: '对', imgUrls: [] },
+      ],
+    });
+    expect(normalizeAnswer({ selections: ['A'] }, j).selections).toEqual(['错']);
+    expect(normalizeAnswer({ selections: ['B'] }, j).selections).toEqual(['对']);
+  });
+
+  it('isSameAnswer 对填空题保持顺序敏感，不把 ["乙","甲"] 误判成与 ["甲","乙"] 相同', () => {
+    expect(
+      isSameAnswer(
+        { questionId: 'q1', blanks: ['甲', '乙'] },
+        { questionId: 'q1', blanks: ['乙', '甲'] },
+        'blank',
+      ),
+    ).toBe(false);
+    expect(
+      isSameAnswer(
+        { questionId: 'q1', blanks: ['甲', '乙'] },
+        { questionId: 'q1', blanks: [' 甲 ', '乙'] },
+        'blank',
+      ),
+    ).toBe(true);
   });
 });

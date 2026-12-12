@@ -3,79 +3,308 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>智答 · 设置</title>
-    <style>
-      body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 20px; color: #1f2937; }
-      h1 { font-size: 20px; } h2 { font-size: 15px; margin: 24px 0 8px; border-left: 3px solid #2563eb; padding-left: 8px; }
-      label { display: block; font-size: 13px; margin: 10px 0 4px; color: #4b5563; }
-      input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px; }
-      input[type=number] { width: 120px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; }
-      .inline { display: flex; gap: 16px; flex-wrap: wrap; }
-      .inline label { margin-right: 0; }
-      .check { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 8px 0; }
-      .hint { font-size: 12px; color: #9ca3af; margin-top: 4px; }
-      .warn { background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 10px; font-size: 12px; color: #b91c1c; margin-top: 8px; }
-      button { margin-top: 24px; background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 10px 28px; font-size: 14px; cursor: pointer; }
-      button.mini { margin-top: 0; padding: 8px 18px; font-size: 13px; }
-      button.green { background: #059669; }
-      textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 11px; padding: 8px; border: 1px solid #d1d5db; border-radius: 8px; }
-      #saved { color: #059669; font-size: 13px; margin-left: 12px; opacity: 0; transition: opacity .2s; }
-    </style>
+    <title>智答 · 控制台设置</title>
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <h1>智答 · 设置 <span id="ver" style="font-size:12px;color:#9ca3af;font-weight:400;"></span></h1>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <img class="brand-icon" src="/icon/48.png" alt="智答" />
+          <div>
+            <div class="brand-title">
+              智答 · 控制台
+              <span id="ver" class="ver-badge"></span>
+            </div>
+            <div class="brand-sub">学习通智能解题与高精度回填辅助</div>
+          </div>
+        </div>
 
-    <h2>模型（OpenAI 兼容）</h2>
-    <label>API 地址（baseURL，如 https://api.deepseek.com）</label>
-    <input type="text" id="apiBase" placeholder="https://api.deepseek.com" />
-    <label>API Key</label>
-    <input type="password" id="apiKey" />
-    <div class="hint">Key 存在浏览器本地（chrome.storage.local），不上传任何服务器。</div>
-    <label>文本模型名</label>
-    <input type="text" id="model" placeholder="deepseek-chat" />
-    <label>视觉模型名（图片题用，留空则图片题留空）</label>
-    <input type="text" id="visionModel" placeholder="qwen-vl-plus" />
+        <div class="topbar-controls">
+          <div class="segmented" role="group" aria-label="界面主题">
+            <button type="button" class="seg-btn" data-theme-choice="system">跟随系统</button>
+            <button type="button" class="seg-btn" data-theme-choice="light">浅色</button>
+            <button type="button" class="seg-btn" data-theme-choice="dark">深色</button>
+          </div>
 
-    <h2>并发调度</h2>
-    <div class="inline">
-      <label>并发数 <input type="number" id="concurrency" min="1" max="10" /></label>
-      <label>间隔下限 ms <input type="number" id="minGapMs" min="0" /></label>
-      <label>间隔上限 ms <input type="number" id="maxGapMs" min="0" /></label>
-    </div>
-    <div class="inline">
-      <label>每分钟请求上限 <input type="number" id="maxPerMinute" min="1" /></label>
-      <label>网络重试次数 <input type="number" id="retries" min="0" max="5" /></label>
+          <label class="master-toggle" id="master-toggle">
+            <span class="status-dot"></span>
+            <span id="enabled-label">已启用</span>
+            <span class="switch">
+              <input type="checkbox" id="enabled" />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+        </div>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidenav" aria-label="设置分区">
+        <a class="nav-link active" href="#sec-model"><span class="nav-num">01</span>模型与接口</a>
+        <a class="nav-link" href="#sec-accuracy"><span class="nav-num">02</span>解题策略与准确率</a>
+        <a class="nav-link" href="#sec-schedule"><span class="nav-num">03</span>并发与限流调度</a>
+        <a class="nav-link" href="#sec-video"><span class="nav-num">04</span>视频连播助手</a>
+        <a class="nav-link" href="#sec-backup"><span class="nav-num">05</span>配置备份与迁移</a>
+      </aside>
+
+      <main class="content">
+        <!-- 01 模型与接口 -->
+        <section class="card" id="sec-model">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">模型与接口（OpenAI 兼容）</h2>
+              <p class="card-desc">选择常用供应商快速填充地址，或填写任意兼容 OpenAI Chat Completions 的接口。</p>
+            </div>
+          </div>
+
+          <div class="presets" id="provider-presets">
+            <button type="button" class="preset-chip" data-base="https://api.deepseek.com" data-model="deepseek-chat">DeepSeek 官方</button>
+            <button type="button" class="preset-chip" data-base="https://api.siliconflow.cn/v1" data-model="deepseek-ai/DeepSeek-V3">硅基流动</button>
+            <button type="button" class="preset-chip" data-base="https://dashscope.aliyuncs.com/compatible-mode/v1" data-model="qwen-plus">阿里云百炼</button>
+            <button type="button" class="preset-chip" data-base="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+          </div>
+
+          <div class="field-grid">
+            <div class="field full">
+              <label for="apiBase">API 地址（baseURL）</label>
+              <input type="text" id="apiBase" placeholder="https://api.deepseek.com" />
+              <div class="hint">支持填域名根路径或 …/v1，自定义域名将在保存时申请对应主机访问权限。</div>
+            </div>
+
+            <div class="field full">
+              <label for="apiKey">API Key</label>
+              <div class="input-wrap">
+                <input type="password" id="apiKey" class="has-eye" placeholder="sk-..." />
+                <button type="button" id="toggle-key" class="eye-btn" title="显示/隐藏 Key">显示</button>
+              </div>
+              <div class="hint">仅保存在本地浏览器存储（chrome.storage.local），不会上传至任何第三方服务器。</div>
+            </div>
+
+            <div class="field">
+              <label for="model">文本模型名</label>
+              <input type="text" id="model" placeholder="deepseek-chat" />
+            </div>
+
+            <div class="field">
+              <label for="visionModel">视觉模型名（图片题用）</label>
+              <input type="text" id="visionModel" placeholder="留空则图片题自动留空" />
+            </div>
+          </div>
+
+          <div id="test-status" class="conn-banner"></div>
+        </section>
+
+        <!-- 02 解题策略与准确率 -->
+        <section class="card" id="sec-accuracy">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">解题策略与准确率</h2>
+              <p class="card-desc">「宁空不错」防线：通过置信度门槛、独立二次复核与推理深度控制错答率。</p>
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field full">
+              <label for="minConfidence">
+                <span>最低置信度阈值（低于则触发复核或留空）</span>
+                <span id="conf-badge" class="pill-tag">0.60 · 推荐平衡</span>
+              </label>
+              <div class="slider-row">
+                <input type="range" id="minConfidenceRange" min="0" max="1" step="0.05" />
+                <input type="number" id="minConfidence" min="0" max="1" step="0.05" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="validateRetries">格式校验失败重试次数</label>
+              <input type="number" id="validateRetries" min="0" max="5" />
+            </div>
+
+            <div class="field">
+              <label>思考强度（reasoning_effort）</label>
+              <div class="segmented" id="effort-seg">
+                <button type="button" class="seg-btn" data-effort="low">低</button>
+                <button type="button" class="seg-btn" data-effort="medium">中</button>
+                <button type="button" class="seg-btn" data-effort="high">高（推荐）</button>
+              </div>
+              <select id="thinkingEffort" class="sr-select" aria-label="思考强度">
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">思考模式（Chain-of-Thought）</div>
+                <div class="toggle-sub">开启后模型先推理再输出结论，显著提高复杂理科与易错选择题准确率</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="thinking" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">低置信度自动独立复核</div>
+                <div class="toggle-sub">当首轮置信度低于阈值时，以审题复核员视角重推一次，有效救回犹豫题目</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="reviewLowConfidence" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">旧版整卷作业页自动开始</div>
+                <div class="toggle-sub">打开旧版整卷页并检测到题目稳定后自动开始求解；结构化考试/作业页请在浮球点击开始</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="autoRun" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+          <div class="hint" style="margin-top:10px;">超星每答一题均会自动实时保存，请在全部填完核对无误后手动点击页面「提交」。</div>
+        </section>
+
+        <!-- 03 并发与限流调度 -->
+        <section class="card" id="sec-schedule">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">并发与限流调度</h2>
+              <p class="card-desc">控制并发请求数、随机抖动间隔与每分钟配额上限，避免触发 429 限流。</p>
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field full">
+              <label for="concurrency">
+                <span>同时并发请求数（1 ~ 10）</span>
+                <span id="conc-badge" class="pill-tag">3 并发</span>
+              </label>
+              <div class="slider-row">
+                <input type="range" id="concurrencyRange" min="1" max="10" step="1" />
+                <input type="number" id="concurrency" min="1" max="10" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="minGapMs">间隔下限（ms）</label>
+              <input type="number" id="minGapMs" min="0" max="60000" />
+            </div>
+
+            <div class="field">
+              <label for="maxGapMs">间隔上限（ms）</label>
+              <input type="number" id="maxGapMs" min="0" max="60000" />
+            </div>
+
+            <div class="field">
+              <label for="maxPerMinute">每分钟请求上限（RPM）</label>
+              <input type="number" id="maxPerMinute" min="1" max="600" />
+            </div>
+
+            <div class="field">
+              <label for="retries">网络 / 限流自动重试次数</label>
+              <input type="number" id="retries" min="0" max="5" />
+            </div>
+          </div>
+
+          <div class="summary-bar" id="sched-summary">当前策略：同时最多 3 题 · 抖动 200~800 ms · 限流 60 次/分</div>
+        </section>
+
+        <!-- 04 视频连播助手 -->
+        <section class="card" id="sec-video">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">视频连播与章节推进</h2>
+              <p class="card-desc">在学习通课程页面控制 HTML5 视频倍速播放、自动切换下个任务点与章节。</p>
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field full">
+              <label for="videoRate">默认播放倍速（0.5× ~ 2.0×）</label>
+              <div class="presets" id="video-rate-presets" style="margin-bottom:8px;">
+                <button type="button" class="preset-chip" data-vrate="1">1.0×</button>
+                <button type="button" class="preset-chip" data-vrate="1.25">1.25×</button>
+                <button type="button" class="preset-chip" data-vrate="1.5">1.5×（推荐）</button>
+                <button type="button" class="preset-chip" data-vrate="2">2.0×</button>
+              </div>
+              <input type="number" id="videoRate" min="0.5" max="2" step="0.25" style="max-width:160px;" />
+            </div>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">默认静音播放</div>
+                <div class="toggle-sub">开启后可避免浏览器策略拦截自动播放，并减少后台刷课干扰</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="videoMuted" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">播完自动切换下一个任务点 / 章节</div>
+                <div class="toggle-sub">当前视频结束后自动播放同节下个视频，或自动跳转至下一未完成章节</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="videoAutoNext" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">进入课程学习页自动开始连播</div>
+                <div class="toggle-sub">打开课程视频页后自动以预设倍速启动播放（默认关闭，可在浮球手动开启）</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="videoAutoStart" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          </div>
+          <div class="hint" style="margin-top:10px;">视频助手仅通过标准 HTML5 播放器倍速与自动切集运行，若遇人机验证/人脸识别会自动暂停等待人工处理。</div>
+        </section>
+
+        <!-- 05 配置备份与迁移 -->
+        <section class="card" id="sec-backup">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">配置备份与迁移</h2>
+              <p class="card-desc">一键导出或导入完整 JSON 配置，更换设备或重装扩展时快速恢复。</p>
+            </div>
+          </div>
+
+          <textarea id="cfg" rows="4" placeholder="点击「导出配置」生成备份文本；或将之前的备份粘入此处后点击「导入配置」。"></textarea>
+          <div class="btn-row">
+            <button type="button" id="export" class="btn btn-secondary">导出配置</button>
+            <button type="button" id="import" class="btn btn-success">导入配置</button>
+          </div>
+          <div class="hint" style="margin-top:8px;">导出文本包含明文 API Key，请妥善保管切勿外发。</div>
+        </section>
+      </main>
     </div>
 
-    <h2>准确率与行为</h2>
-    <div class="inline">
-      <label>最低置信度（低于则留空）<input type="number" id="minConfidence" min="0" max="1" step="0.05" /></label>
-      <label>格式校验重试次数 <input type="number" id="validateRetries" min="0" max="5" /></label>
-    </div>
-    <div class="check"><input type="checkbox" id="reviewLowConfidence" /> 低置信度自动复核（只对没把握的题多发一次请求，明显减少留空）</div>
-    <div class="check"><input type="checkbox" id="thinking" /> 思考模式（先推理再作答，更准但更慢 —— 推荐）</div>
-    <div class="inline">
-      <label>思考强度
-        <select id="thinkingEffort" style="padding:8px;border:1px solid #d1d5db;border-radius:8px;">
-          <option value="low">低</option>
-          <option value="medium">中</option>
-          <option value="high">高（推荐）</option>
-        </select>
-      </label>
-    </div>
-    <div class="check"><input type="checkbox" id="autoRun" /> 检测到整卷后自动开始</div>
-    <div class="check"><input type="checkbox" id="autoSubmit" /> 自动点「提交」（<b>默认关闭</b>）</div>
-    <div class="warn">「提交」是不可逆动作：填错只是错一道，提交错误就是整卷定稿。超星本身每答一题实时保存，不需要点提交来保存。</div>
-
-    <button id="save">保存</button><span id="saved">已保存 ✓</span>
-
-    <h2>配置备份 / 迁移</h2>
-    <textarea id="cfg" rows="4" placeholder="点「导出配置」把当前配置变成一段文本；或把之前导出的文本粘进来点「导入配置」。"></textarea>
-    <div class="inline" style="margin-top:8px">
-      <button id="export" class="mini">导出配置</button>
-      <button id="import" class="mini green">导入配置</button>
-    </div>
-    <div class="hint">导出的文本里包含 API Key，请不要外发。换文件夹、换电脑、重装扩展时，用它一秒恢复，不用重新手填。</div>
+    <footer class="actionbar">
+      <div class="actionbar-inner">
+        <span id="saved">已保存 ✓</span>
+        <div class="action-btns">
+          <button type="button" id="test" class="btn btn-secondary">测试连接</button>
+          <button type="button" id="save" class="btn btn-primary">保存设置</button>
+        </div>
+      </div>
+    </footer>
 
     <script type="module" src="./main.ts"></script>
   </body>

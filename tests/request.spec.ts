@@ -59,4 +59,23 @@ describe('requestWithRetry', () => {
     await expect(requestWithRetry(fn, 0, 1)).rejects.toThrow('500');
     expect(fn).toHaveBeenCalledTimes(1);
   });
+
+  it('原生 AbortSignal.timeout 的 DOMException("signal timed out", "TimeoutError") 会触发重试', async () => {
+    let calls = 0;
+    const fn = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new DOMException('signal timed out', 'TimeoutError');
+      return 'ok';
+    });
+    await expect(requestWithRetry(fn, 1, 1)).resolves.toBe('ok');
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('HTTP 400 错误体中出现数字 500 不会误触发重试', async () => {
+    const fn = vi.fn(async () => {
+      throw new Error('HTTP 400 {"error":"max_tokens 500 invalid"}');
+    });
+    await expect(requestWithRetry(fn, 3, 1)).rejects.toThrow('400');
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
 });

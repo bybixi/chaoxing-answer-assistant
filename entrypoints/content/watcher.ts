@@ -2,7 +2,7 @@
  * 整卷侦测（设计文档 §4.1 第①步）。
  *
  * 学习通作业可能异步渲染，用 MutationObserver + DOM 稳定检测，
- * 而不是抢跑 document_start（那会撞上 DOM 未构建的坑）。
+ * 同时比对题目数量和题目指纹，确保 SPA 换一份相同题数的试卷时仍能重新触发。
  */
 
 import { SELECTORS } from './parse/selectors';
@@ -17,41 +17,53 @@ export function watchForQuestions(
   let debounceTimer: number | undefined;
   let stableTimer: number | undefined;
   let lastCount = -1;
+  let lastFingerprint = '';
   let settled = false;
 
-  const countQuestions = () => document.querySelectorAll(SELECTORS.questionItem).length;
+  const inspectDom = () => {
+    const items = document.querySelectorAll<HTMLElement>(SELECTORS.questionItem);
+    const count = items.length;
+    if (count === 0) return { count: 0, fp: '' };
+    const parts: string[] = [];
+    for (let i = 0; i < Math.min(count, 5); i++) {
+      parts.push(
+        items[i].getAttribute('data') ?? (items[i].textContent ?? '').trim().slice(0, 32),
+      );
+    }
+    return { count, fp: `${count}:${parts.join('|')}` };
+  };
 
   const scheduleCheck = () => {
     if (signal.stopped) return;
     window.clearTimeout(debounceTimer);
     debounceTimer = window.setTimeout(() => {
-      const count = countQuestions();
+      const { count, fp } = inspectDom();
       if (count === 0) return;
 
-      // 数量变化了，重新等待稳定
-      if (count !== lastCount) {
+      // 数量或指纹变化了，重新等待稳定
+      if (count !== lastCount || fp !== lastFingerprint) {
         lastCount = count;
+        lastFingerprint = fp;
         settled = false;
       }
 
       window.clearTimeout(stableTimer);
-      // 连续 STABLE_MS 没有新变化 → 视为整卷加载完毕
       stableTimer = window.setTimeout(() => {
         if (signal.stopped || settled) return;
         settled = true;
-        onStable(countQuestions());
+        onStable(inspectDom().count);
       }, STABLE_MS);
     }, DEBOUNCE_MS);
   };
 
   const observer = new MutationObserver(() => {
-    // ★ settled 之后不能就此装死：SPA 里换一份作业时 DOM 会整体替换，
-    //   此时必须重新侦测，否则新作业永远不会被处理（此前 observer 回调直接 return）。
+    // ★ settled 之后若题目数量或指纹发生变化（SPA 切卷），必须重新触发侦测
     if (settled) {
-      const count = countQuestions();
-      if (count > 0 && count !== lastCount) {
+      const { count, fp } = inspectDom();
+      if (count > 0 && (count !== lastCount || fp !== lastFingerprint)) {
         settled = false;
         lastCount = count;
+        lastFingerprint = fp;
       } else {
         return;
       }

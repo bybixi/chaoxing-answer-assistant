@@ -1,21 +1,21 @@
 import { browser, storage } from '#imports';
 import { onMessage, sendToBackground } from '../../../shared/messaging';
-import type { RunState } from '../../../shared/types/messages';
+import type { RunState, VideoState } from '../../../shared/types/messages';
+import { nextThemeMode, setThemeMode, subscribeTheme, THEME_LABEL, type ThemeMode } from '../../../shared/theme';
+import { formatTime } from '../../../shared/videoUtils';
 import { solveCurrentQuestion } from '../single';
 import { runWholePage, stopWholePage } from '../wholePage';
 import { detectPageShape, isExamPage, isExamStylePage } from '../parse/exam';
+import { findNextChapterTarget, isStudyPage } from '../chapterDom';
 
 /**
- * 浮球 UI（顶层 frame）。
+ * 浮球指令中心（顶层 frame，Shadow DOM 隔离，完整适配浅色 / 深色 / 跟随系统）。
  *
- * 交互设计：
- *  - **可拖动**：按住球身拖动，松手**吸附到最近一侧边缘**（球心在哪半边就贴哪边），
- *    纵向位置保留并夹在视口内。
- *  - **可隐藏**：收起后缩成**贴边的半透明小角标**，悬停变亮，点一下复原；
- *    面板里也有明确的「收起」按钮，双击球体同样收起。
- *  - **位置持久化**：考试页每切一题就整页刷新，位置/隐藏态必须存 storage，
- *    否则浮球每次都会跳回原点。
- *  - **方向上自适应**：球在左半边→面板朝右开，右半边→朝左开；上方空间不足→改向下开。
+ * 特性：
+ *  - 可拖动、松手自动吸边、位置与隐藏态跨页面导航持久化
+ *  - 球体集成实时 SVG 进度环，运行中直观展示答题进度
+ *  - 面板自适应左右/上下弹出，含阶段状态徽标、4 项 KPI 网格、进度条、主题切换、快捷跳转设置页与逐题说明流
+ *  - 严格保留全部交互事件与嵌套 iframe 远程路由（CMD_START / CMD_STOP / CMD_SINGLE）
  */
 
 interface UiState {
@@ -25,19 +25,19 @@ interface UiState {
 }
 
 const DEFAULT_UI: UiState = { x: null, y: null, hidden: false };
-const BALL = 52;
-const TAB_W = 22;
-const TAB_H = 46;
+const BALL = 54;
+const TAB_W = 26;
+const TAB_H = 50;
 const MARGIN = 16;
 const HOST_ID = 'zhida-floatball-host';
+const RING_R = 23;
+const RING_CIRC = 2 * Math.PI * RING_R;
 
-/** 防止同一文档里被初始化两次（历史 bug：某些页面出现两个浮球） */
 let shellBooted = false;
 
 export function startShell(): void {
   if (shellBooted) return;
   shellBooted = true;
-  // 双保险：若文档里已存在浮球宿主（例如内容脚本被重复注入），先清掉
   document.getElementById(HOST_ID)?.remove();
 
   const uiItem = storage.defineItem<UiState>('local:ui', { fallback: DEFAULT_UI });
@@ -50,71 +50,480 @@ export function startShell(): void {
   const shadow = host.attachShadow({ mode: 'closed' });
 
   const style = document.createElement('style');
-  // 注意：shadow DOM 里不能靠后代选择器匹配宿主元素（.host-hidden .ball 无效），
-  // 形态类必须写成 :host(.xxx) 形式
   style.textContent = `
-    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    :host {
+      --zd-bg: rgba(255, 255, 255, 0.94);
+      --zd-surface: #f8fafc;
+      --zd-surface-2: #f1f5f9;
+      --zd-border: rgba(15, 23, 42, 0.1);
+      --zd-text: #0f172a;
+      --zd-text-sub: #475569;
+      --zd-text-muted: #64748b;
+      --zd-accent: #2563eb;
+      --zd-accent-2: #4f46e5;
+      --zd-accent-soft: rgba(37, 99, 235, 0.1);
+      --zd-ok: #059669;
+      --zd-ok-soft: rgba(5, 150, 105, 0.12);
+      --zd-warn: #d97706;
+      --zd-warn-soft: rgba(217, 119, 6, 0.12);
+      --zd-err: #dc2626;
+      --zd-err-soft: rgba(220, 38, 38, 0.12);
+      --zd-shadow: 0 14px 36px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+      --zd-ball-shadow: 0 6px 18px rgba(37, 99, 235, 0.35);
+    }
 
-    .ball { width:${BALL}px; height:${BALL}px; border-radius:16px; background:#2563eb;
-      display:flex; align-items:center; justify-content:center; cursor:grab; overflow:hidden;
-      box-shadow:0 4px 14px rgba(0,0,0,.25); user-select:none;
-      transition:transform .15s, box-shadow .2s; touch-action:none; }
-    .ball:active { cursor:grabbing; }
-    .ball:hover { transform:scale(1.05); }
-    .ball img { width:100%; height:100%; display:block; pointer-events:none; }
-    .ball.running { box-shadow:0 0 0 3px rgba(5,150,105,.55), 0 4px 14px rgba(0,0,0,.25); }
+    :host([data-theme="dark"]) {
+      --zd-bg: rgba(17, 24, 39, 0.93);
+      --zd-surface: rgba(30, 41, 59, 0.72);
+      --zd-surface-2: rgba(30, 41, 59, 0.95);
+      --zd-border: rgba(148, 163, 184, 0.16);
+      --zd-text: #f1f5f9;
+      --zd-text-sub: #cbd5e1;
+      --zd-text-muted: #94a3b8;
+      --zd-accent: #60a5fa;
+      --zd-accent-2: #818cf8;
+      --zd-accent-soft: rgba(96, 165, 250, 0.16);
+      --zd-ok: #34d399;
+      --zd-ok-soft: rgba(52, 211, 153, 0.15);
+      --zd-warn: #fbbf24;
+      --zd-warn-soft: rgba(251, 191, 36, 0.15);
+      --zd-err: #f87171;
+      --zd-err-soft: rgba(248, 113, 113, 0.16);
+      --zd-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.35);
+      --zd-ball-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+    }
 
-    /* 收起后的小角标：贴边、半透明、悬停变亮；贴边侧不做圆角，读起来才像"从边上露出来" */
-    .tab { display:none; width:${TAB_W}px; height:${TAB_H}px; overflow:hidden;
-      background:rgba(37,99,235,.55); align-items:center; justify-content:center;
-      cursor:pointer; box-shadow:0 2px 10px rgba(0,0,0,.2); opacity:.55;
-      transition:opacity .18s, background .18s; }
-    .tabInner { display:flex; align-items:center; justify-content:center; gap:1px;
-      width:100%; height:100%; color:#fff; font-size:12px; }
-    .tab:hover { opacity:1; background:#2563eb; }
-    .tab img { width:14px; height:14px; flex:0 0 auto; display:block; opacity:.95; pointer-events:none; }
-    .tab .chev { font-size:10px; color:#fff; opacity:.8; line-height:1; pointer-events:none; }
-    .tab.running { background:rgba(5,150,105,.6); opacity:.8; }
-    :host(.side-right) .tab { border-radius:10px 0 0 10px; }
-    :host(.side-left)  .tab { border-radius:0 10px 10px 0; }
+    * {
+      box-sizing: border-box;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
 
-    :host(.host-hidden) .ball, :host(.host-hidden) .panel { display:none !important; }
-    :host(.host-hidden) .tab { display:flex; }
+    /* ── 悬浮球本体 ── */
+    .ball {
+      position: relative;
+      width: ${BALL}px;
+      height: ${BALL}px;
+      border-radius: 17px;
+      background: linear-gradient(135deg, #1e3a8a, #2563eb 55%, #6366f1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      overflow: hidden;
+      box-shadow: var(--zd-ball-shadow);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      user-select: none;
+      transition: transform .16s ease, box-shadow .2s ease;
+      touch-action: none;
+    }
+    .ball:active { cursor: grabbing; }
+    .ball:hover { transform: scale(1.06); }
+    .ball img { width: 100%; height: 100%; display: block; pointer-events: none; border-radius: 16px; }
+    .ball.running { box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.55), var(--zd-ball-shadow); }
 
-    .panel { position:absolute; width:268px; background:#fff; color:#1f2937; border-radius:12px;
-      box-shadow:0 8px 30px rgba(0,0,0,.18); padding:14px; font-size:13px; display:none; }
-    .panel.open { display:block; }
-    :host(.side-right) .panel { right:0; left:auto; }
-    :host(.side-left) .panel { left:0; right:auto; }
-    :host(.panel-up) .panel { bottom:${BALL + 10}px; top:auto; }
-    :host(.panel-down) .panel { top:${BALL + 10}px; bottom:auto; }
+    .ring {
+      position: absolute;
+      inset: 0;
+      width: ${BALL}px;
+      height: ${BALL}px;
+      pointer-events: none;
+      transform: rotate(-90deg);
+      opacity: 0;
+      transition: opacity .2s;
+    }
+    .ball.running .ring { opacity: 1; }
+    .ring-track {
+      fill: none;
+      stroke: rgba(255, 255, 255, 0.22);
+      stroke-width: 3;
+    }
+    .ring-fill {
+      fill: none;
+      stroke: #34d399;
+      stroke-width: 3;
+      stroke-linecap: round;
+      stroke-dasharray: ${RING_CIRC};
+      stroke-dashoffset: ${RING_CIRC};
+      transition: stroke-dashoffset .3s ease;
+    }
 
-    .head { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; }
-    h4 { margin:0 0 8px; font-size:14px; }
-    .collapse { border:0; background:#f3f4f6; color:#6b7280; border-radius:7px;
-      padding:3px 8px; font-size:11px; cursor:pointer; white-space:nowrap; font-family:inherit; }
-    .collapse:hover { background:#e5e7eb; color:#374151; }
-    .row { display:flex; gap:8px; margin-top:8px; }
-    .row button { flex:1; border:0; border-radius:8px; padding:7px 0; cursor:pointer;
-      font-size:12px; background:#e5e7eb; font-family:inherit; }
-    .row button.primary { background:#2563eb; color:#fff; }
-    .row button.danger { background:#ef4444; color:#fff; }
-    .row button:disabled { opacity:.45; cursor:not-allowed; }
-    .stats { display:flex; gap:10px; margin-top:8px; color:#6b7280; flex-wrap:wrap; }
-    .msg { margin-top:8px; color:#9ca3af; word-break:break-all; max-height:60px; overflow:auto; }
-    .single { margin-top:6px; font-size:12px; word-break:break-all; display:none; }
-    .single.on { display:block; }
-    .notes { margin-top:8px; border-top:1px solid #f3f4f6; padding-top:6px; color:#b45309;
-      font-size:11.5px; line-height:1.5; max-height:88px; overflow:auto; display:none; }
-    .notes.on { display:block; }
-    .hint { margin-top:8px; color:#c7cad1; font-size:10.5px; }
+    /* ── 贴边收起小角标 ── */
+    .tab {
+      display: none;
+      width: ${TAB_W}px;
+      height: ${TAB_H}px;
+      overflow: hidden;
+      background: var(--zd-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--zd-border);
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: var(--zd-shadow);
+      opacity: .76;
+      transition: opacity .18s, transform .18s;
+    }
+    .tab:hover { opacity: 1; }
+    .tabInner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      width: 100%;
+      height: 100%;
+      color: var(--zd-text);
+    }
+    .tab img { width: 15px; height: 15px; border-radius: 4px; display: block; pointer-events: none; }
+    .tab .chev { font-size: 11px; color: var(--zd-text-muted); line-height: 1; pointer-events: none; }
+    .tab .dot {
+      display: none;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--zd-ok);
+    }
+    .tab.running .dot { display: block; }
+    :host(.side-right) .tab { border-radius: 12px 0 0 12px; border-right: 0; }
+    :host(.side-left)  .tab { border-radius: 0 12px 12px 0; border-left: 0; }
+
+    :host(.host-hidden) .ball, :host(.host-hidden) .panel { display: none !important; }
+    :host(.host-hidden) .tab { display: flex; }
+
+    /* ── 指令面板 ── */
+    .panel {
+      position: absolute;
+      width: 308px;
+      background: var(--zd-bg);
+      color: var(--zd-text);
+      border: 1px solid var(--zd-border);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-radius: 16px;
+      box-shadow: var(--zd-shadow);
+      padding: 14px;
+      font-size: 12.5px;
+      display: none;
+    }
+    .panel.open { display: block; }
+    :host(.side-right) .panel { right: 0; left: auto; }
+    :host(.side-left)  .panel { left: 0; right: auto; }
+    :host(.panel-up)   .panel { bottom: ${BALL + 10}px; top: auto; }
+    :host(.panel-down) .panel { top: ${BALL + 10}px; bottom: auto; }
+
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .brand img { width: 20px; height: 20px; border-radius: 6px; flex-shrink: 0; }
+    .title { font-size: 13.5px; font-weight: 700; white-space: nowrap; }
+
+    .phase-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--zd-surface-2);
+      color: var(--zd-text-muted);
+      white-space: nowrap;
+    }
+    .phase-badge.running { background: var(--zd-accent-soft); color: var(--zd-accent); }
+    .phase-badge.done { background: var(--zd-ok-soft); color: var(--zd-ok); }
+    .phase-badge.error { background: var(--zd-err-soft); color: var(--zd-err); }
+    .phase-badge.stopped { background: var(--zd-warn-soft); color: var(--zd-warn); }
+
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .icon-btn {
+      border: 1px solid transparent;
+      background: var(--zd-surface);
+      color: var(--zd-text-muted);
+      border-radius: 8px;
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      font-family: inherit;
+      transition: background .15s, color .15s, border-color .15s;
+    }
+    .icon-btn:hover {
+      background: var(--zd-surface-2);
+      color: var(--zd-text);
+      border-color: var(--zd-border);
+    }
+
+    /* ── 进度条 ── */
+    .progress-wrap {
+      margin-bottom: 10px;
+    }
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--zd-text-muted);
+      margin-bottom: 5px;
+    }
+    .progress-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--zd-surface-2);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--zd-accent), var(--zd-accent-2));
+      transition: width .25s ease;
+    }
+
+    /* ── 4 格统计 KPI ── */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .kpi {
+      background: var(--zd-surface);
+      border: 1px solid var(--zd-border);
+      border-radius: 10px;
+      padding: 6px 4px;
+      text-align: center;
+    }
+    .kpi-val {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--zd-text);
+      line-height: 1.2;
+    }
+    .kpi.ok .kpi-val { color: var(--zd-ok); }
+    .kpi.warn .kpi-val { color: var(--zd-warn); }
+    .kpi.err .kpi-val { color: var(--zd-err); }
+    .kpi-lbl {
+      font-size: 10px;
+      color: var(--zd-text-muted);
+      margin-top: 2px;
+    }
+
+    /* ── 状态、诊断与反馈卡片 ── */
+    .msg {
+      background: var(--zd-surface);
+      border: 1px solid var(--zd-border);
+      border-radius: 9px;
+      padding: 7px 9px;
+      color: var(--zd-text-sub);
+      font-size: 11.5px;
+      line-height: 1.45;
+      word-break: break-word;
+      max-height: 58px;
+      overflow: auto;
+    }
+    .diag, .single {
+      margin-top: 7px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      word-break: break-word;
+      display: none;
+      background: var(--zd-surface);
+      border: 1px solid var(--zd-border);
+      color: var(--zd-text-muted);
+    }
+    .diag.on, .single.on { display: block; }
+
+    .notes {
+      margin-top: 7px;
+      border-radius: 9px;
+      padding: 6px 8px;
+      background: var(--zd-warn-soft);
+      color: var(--zd-warn);
+      font-size: 11px;
+      line-height: 1.45;
+      max-height: 92px;
+      overflow: auto;
+      display: none;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .notes.on { display: flex; }
+    .note-item {
+      word-break: break-word;
+    }
+
+    /* ── 动作按钮 ── */
+    .row {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .row button {
+      flex: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      border: 1px solid var(--zd-border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      background: var(--zd-surface);
+      color: var(--zd-text);
+      font-family: inherit;
+      transition: transform .1s, opacity .15s, background .15s;
+    }
+    .row button:hover:not(:disabled) { background: var(--zd-surface-2); }
+    .row button:active:not(:disabled) { transform: scale(0.98); }
+    .row button.primary {
+      border-color: transparent;
+      background: linear-gradient(135deg, var(--zd-accent), var(--zd-accent-2));
+      color: #ffffff;
+    }
+    .row button.primary:hover:not(:disabled) { opacity: 0.92; }
+    .row button.danger {
+      border-color: rgba(239, 68, 68, 0.28);
+      background: var(--zd-err-soft);
+      color: var(--zd-err);
+    }
+    .row button.danger:hover:not(:disabled) { opacity: 0.88; }
+    .row button:disabled { opacity: .45; cursor: not-allowed; }
+
+    .hint {
+      margin-top: 8px;
+      color: var(--zd-text-muted);
+      font-size: 10.5px;
+      text-align: center;
+      opacity: 0.8;
+    }
+
+    /* ── 双功能选项卡（答题助手 / 视频助手） ── */
+    .mode-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--zd-surface);
+      border: 1px solid var(--zd-border);
+      margin-bottom: 10px;
+    }
+    .mode-tab {
+      border: 0;
+      background: transparent;
+      color: var(--zd-text-muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 5px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: inherit;
+      transition: background .15s, color .15s;
+    }
+    .mode-tab:hover { color: var(--zd-text); }
+    .mode-tab.active {
+      background: var(--zd-surface-2);
+      color: var(--zd-text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .mode-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--zd-ok);
+      display: none;
+    }
+    .mode-dot.on { display: inline-block; }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    /* ── 视频助手控件 ── */
+    .v-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .v-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--zd-surface);
+      border: 1px solid var(--zd-border);
+      color: var(--zd-text-muted);
+    }
+    .v-pill.ok { background: var(--zd-ok-soft); color: var(--zd-ok); border-color: transparent; }
+    .v-chips {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 5px;
+      margin-bottom: 10px;
+    }
+    .v-chip {
+      border: 1px solid var(--zd-border);
+      background: var(--zd-surface);
+      color: var(--zd-text-sub);
+      border-radius: 8px;
+      padding: 5px 2px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      text-align: center;
+      transition: border-color .15s, background .15s, color .15s;
+    }
+    .v-chip:hover { border-color: var(--zd-accent); color: var(--zd-accent); }
+    .v-chip.active {
+      background: var(--zd-accent-soft);
+      border-color: var(--zd-accent);
+      color: var(--zd-accent);
+    }
+    .v-warn {
+      margin-top: 7px;
+      padding: 7px 9px;
+      border-radius: 9px;
+      background: var(--zd-err-soft);
+      color: var(--zd-err);
+      font-size: 11.5px;
+      line-height: 1.4;
+      display: none;
+    }
+    .v-warn.on { display: block; }
   `;
 
-  /** 创建图标 img；加载失败时**移除 img 并退化为文字**（避免出现"破图 + 文字"） */
   function iconImg(path: string, fallbackText: string, parent: HTMLElement): void {
     try {
       const img = document.createElement('img');
-      // WXT 的 PublicPath 联合类型只覆盖入口 HTML，这里显式绕过
       img.src = browser.runtime.getURL(path as never);
       img.alt = '';
       img.addEventListener('error', () => {
@@ -131,12 +540,31 @@ export function startShell(): void {
   ball.className = 'ball';
   iconImg('/icon/48.png', '智答', ball);
 
+  const ringSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ringSvg.setAttribute('class', 'ring');
+  ringSvg.setAttribute('viewBox', `0 0 ${BALL} ${BALL}`);
+  const ringTrack = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  ringTrack.setAttribute('class', 'ring-track');
+  ringTrack.setAttribute('cx', String(BALL / 2));
+  ringTrack.setAttribute('cy', String(BALL / 2));
+  ringTrack.setAttribute('r', String(RING_R));
+  const ringFill = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  ringFill.setAttribute('class', 'ring-fill');
+  ringFill.setAttribute('cx', String(BALL / 2));
+  ringFill.setAttribute('cy', String(BALL / 2));
+  ringFill.setAttribute('r', String(RING_R));
+  ringSvg.append(ringTrack, ringFill);
+  ball.appendChild(ringSvg);
+
   const tab = document.createElement('div');
   tab.className = 'tab';
   tab.title = '智答（点击展开）';
   {
     const wrap = document.createElement('span');
     wrap.className = 'tabInner';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    wrap.appendChild(dot);
     iconImg('/icon/32.png', '智', wrap);
     const chev = document.createElement('span');
     chev.className = 'chev';
@@ -148,26 +576,151 @@ export function startShell(): void {
   panel.className = 'panel';
   panel.innerHTML = `
     <div class="head">
-      <h4>智答 · 学习通自动答题</h4>
-      <button class="collapse" id="zd-hide" title="收起为贴边小角标">收起 ▸</button>
+      <div class="brand">
+        <span id="zd-head-icon"></span>
+        <span class="title">智答</span>
+        <span class="phase-badge" id="zd-phase">就绪</span>
+      </div>
+      <div class="head-actions">
+        <button type="button" class="icon-btn" id="zd-theme" title="切换主题">◐</button>
+        <button type="button" class="icon-btn" id="zd-settings" title="打开设置">⚙</button>
+        <button type="button" class="icon-btn" id="zd-hide" title="收起为贴边角标">▸</button>
+      </div>
     </div>
-    <div class="stats"><span id="zd-total">总 0</span><span id="zd-done">已填 0</span>
-    <span id="zd-empty">留空 0</span><span id="zd-fail">失败 0</span></div>
-    <div class="msg" id="zd-msg">打开作业页后自动开始</div>
-    <div class="notes" id="zd-notes"></div>
-    <div class="single" id="zd-single"></div>
-    <div class="row"><button class="primary" id="zd-start">开始</button><button class="danger" id="zd-stop">停止</button></div>
-    <div class="row"><button id="zd-current">只答当前题</button></div>
-    <div class="hint">拖动圆球可移动位置 · 松手自动吸边 · 双击球可收起</div>
+
+    <div class="mode-tabs" role="tablist">
+      <button type="button" class="mode-tab active" id="zd-tab-quiz" data-pane="quiz">答题助手</button>
+      <button type="button" class="mode-tab" id="zd-tab-video" data-pane="video">
+        <span>视频助手</span><span class="mode-dot" id="zd-v-dot"></span>
+      </button>
+    </div>
+
+    <div class="pane active" id="zd-pane-quiz">
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <span id="zd-prog-label">总体进度</span>
+          <span id="zd-prog-pct">0%</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" id="zd-prog-fill"></div></div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi"><div class="kpi-val" id="zd-total">0</div><div class="kpi-lbl">总题</div></div>
+        <div class="kpi ok"><div class="kpi-val" id="zd-done">0</div><div class="kpi-lbl">已填</div></div>
+        <div class="kpi warn"><div class="kpi-val" id="zd-empty">0</div><div class="kpi-lbl">留空</div></div>
+        <div class="kpi err"><div class="kpi-val" id="zd-fail">0</div><div class="kpi-lbl">失败</div></div>
+      </div>
+
+      <div class="msg" id="zd-msg">打开作业页后点击「开始」</div>
+      <div class="diag" id="zd-diag"></div>
+      <div class="notes" id="zd-notes"></div>
+      <div class="single" id="zd-single"></div>
+
+      <div class="row">
+        <button type="button" class="primary" id="zd-start">开始整卷</button>
+        <button type="button" class="danger" id="zd-stop">停止</button>
+      </div>
+      <div class="row">
+        <button type="button" id="zd-current">只答当前题</button>
+      </div>
+    </div>
+
+    <div class="pane" id="zd-pane-video">
+      <div class="v-head">
+        <span class="v-pill" id="zd-v-status">待机</span>
+        <span class="v-pill" id="zd-v-count">已连播 0 节</span>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-meta">
+          <span id="zd-v-time">00:00 / 00:00</span>
+          <span id="zd-v-pct">0%</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" id="zd-v-fill"></div></div>
+      </div>
+
+      <div class="v-chips" id="zd-v-rates">
+        <button type="button" class="v-chip" data-rate="1">1×</button>
+        <button type="button" class="v-chip" data-rate="1.25">1.25×</button>
+        <button type="button" class="v-chip active" data-rate="1.5">1.5×</button>
+        <button type="button" class="v-chip" data-rate="2">2×</button>
+        <button type="button" class="v-chip" id="zd-v-mute">静音 ✓</button>
+      </div>
+
+      <div class="msg" id="zd-v-msg">打开课程视频页后点击「开始连播」</div>
+      <div class="v-warn" id="zd-v-warn"></div>
+
+      <div class="row">
+        <button type="button" class="primary" id="zd-v-start">开始连播</button>
+        <button type="button" class="danger" id="zd-v-stop">停止</button>
+      </div>
+      <div class="row">
+        <button type="button" id="zd-v-next">切换下一节</button>
+      </div>
+    </div>
+
+    <div class="hint">拖动圆球移动 · 松手自动吸边</div>
   `;
+
+  const headIconSlot = panel.querySelector('#zd-head-icon') as HTMLElement | null;
+  if (headIconSlot) iconImg('/icon/32.png', '', headIconSlot);
 
   shadow.append(style, ball, panel, tab);
   document.documentElement.appendChild(host);
+
+  // ────────────────────────── 主题订阅 ──────────────────────────
+  let activeThemeMode: ThemeMode = 'system';
+  const themeBtn = shadow.querySelector('#zd-theme') as HTMLButtonElement | null;
+  const THEME_ICON: Record<ThemeMode, string> = {
+    system: '◐',
+    light: '☀',
+    dark: '☾',
+  };
+
+  subscribeTheme((mode, resolved) => {
+    activeThemeMode = mode;
+    host.dataset.theme = resolved;
+    if (themeBtn) {
+      themeBtn.textContent = THEME_ICON[mode];
+      themeBtn.title = `主题：${THEME_LABEL[mode]}（点击切换）`;
+    }
+  });
+
+  themeBtn?.addEventListener('click', () => {
+    void setThemeMode(nextThemeMode(activeThemeMode));
+  });
+
+  shadow.querySelector('#zd-settings')?.addEventListener('click', () => {
+    void sendToBackground('OPEN_OPTIONS', undefined).catch(() => {});
+  });
 
   // ────────────────────────── 状态与布局 ──────────────────────────
   const pos = { x: 0, y: 0 };
   let hidden = false;
   let open = false;
+  let wasBusy = false;
+  let quizBusy = false;
+  let videoBusy = false;
+  let currentVideoRate = 1.5;
+  let currentVideoMuted = true;
+  let activePane: 'quiz' | 'video' = isStudyPage() ? 'video' : 'quiz';
+
+  const switchPane = (pane: 'quiz' | 'video') => {
+    activePane = pane;
+    shadow.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.pane === pane);
+    });
+    shadow.querySelector('#zd-pane-quiz')?.classList.toggle('active', pane === 'quiz');
+    shadow.querySelector('#zd-pane-video')?.classList.toggle('active', pane === 'video');
+  };
+
+  shadow.querySelectorAll<HTMLButtonElement>('.mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.pane === 'video' ? 'video' : 'quiz';
+      switchPane(p);
+    });
+  });
+  switchPane(activePane);
 
   const clampY = (y: number) =>
     Math.min(Math.max(y, MARGIN), Math.max(MARGIN, window.innerHeight - BALL - MARGIN));
@@ -179,14 +732,12 @@ export function startShell(): void {
     host.classList.toggle('side-right', !sideLeft);
     host.classList.toggle('host-hidden', hidden);
 
-    // 上方空间不足则面板向下开
-    const needUp = BALL + 10 + 320;
+    const needUp = BALL + 10 + 380;
     const canUp = pos.y > needUp;
     host.classList.toggle('panel-up', canUp);
     host.classList.toggle('panel-down', !canUp);
 
     if (hidden) {
-      // 收起态：小角标贴在对应侧边缘
       const y = Math.min(
         Math.max(pos.y, MARGIN),
         Math.max(MARGIN, window.innerHeight - TAB_H - MARGIN),
@@ -195,9 +746,9 @@ export function startShell(): void {
       host.style.top = `${y}px`;
       host.style.width = `${TAB_W}px`;
       host.style.height = `${TAB_H}px`;
-      // 箭头朝屏幕内侧，提示"可以拉出来"
       const chev = tab.querySelector('.chev');
-      if (chev) chev.textContent = sideLeft ? '›' : '‹';    } else {
+      if (chev) chev.textContent = sideLeft ? '›' : '‹';
+    } else {
       pos.y = clampY(pos.y);
       pos.x = Math.min(Math.max(pos.x, MARGIN), Math.max(MARGIN, vw - BALL - MARGIN));
       host.style.left = `${pos.x}px`;
@@ -213,7 +764,6 @@ export function startShell(): void {
     layout();
   }
 
-  /** 松手吸附：贴到最近的一侧边缘，纵向保留 */
   function snapToEdge(): void {
     const sideLeft = pos.x + BALL / 2 < window.innerWidth / 2;
     pos.x = sideLeft ? MARGIN : window.innerWidth - BALL - MARGIN;
@@ -246,9 +796,9 @@ export function startShell(): void {
     if (!drag) return;
     const dx = e.clientX - drag.sx;
     const dy = e.clientY - drag.sy;
-    if (!drag.moved && Math.hypot(dx, dy) < 5) return; // 拖动阈值：小抖动仍算点击
+    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
     drag.moved = true;
-    if (open) togglePanel(false); // 拖动时收起面板，避免遮挡
+    if (open) togglePanel(false);
     setPos(drag.ox + dx, drag.oy + dy);
   });
 
@@ -266,9 +816,6 @@ export function startShell(): void {
   }
   ball.addEventListener('pointerup', endDrag);
   ball.addEventListener('pointercancel', endDrag);
-
-  // 双击球体直接收起
-  ball.addEventListener('dblclick', () => setHidden(true));
 
   function togglePanel(next?: boolean): void {
     open = next ?? !open;
@@ -294,75 +841,178 @@ export function startShell(): void {
   };
 
   const PHASE_LABEL: Record<RunState['phase'], string> = {
-    idle: '就绪，点击「开始」',
-    collect: '遍历整卷中…',
-    solve: 'AI 并发求解中…',
-    fill: '逐题回填中…',
-    done: '本轮完成',
+    idle: '就绪',
+    collect: '采集中',
+    solve: 'AI 求解',
+    fill: '回填中',
+    done: '已完成',
     stopped: '已停止',
     error: '出错',
   };
 
   const render = (s: RunState | null) => {
     if (!s) return;
-    setText('zd-total', `总 ${s.total}`);
-    setText('zd-done', `已填 ${s.done}`);
-    setText('zd-empty', `留空 ${s.empty}`);
-    setText('zd-fail', `失败 ${s.failed}`);
+    setText('zd-total', String(s.total));
+    setText('zd-done', String(s.done));
+    setText('zd-empty', String(s.empty));
+    setText('zd-fail', String(s.failed));
     setText('zd-msg', s.message || PHASE_LABEL[s.phase]);
+
+    const phaseEl = shadow.querySelector('#zd-phase');
+    if (phaseEl) {
+      phaseEl.textContent = PHASE_LABEL[s.phase];
+      const cls =
+        s.phase === 'collect' || s.phase === 'solve' || s.phase === 'fill'
+          ? 'running'
+          : s.phase === 'done' || s.phase === 'error' || s.phase === 'stopped'
+            ? s.phase
+            : '';
+      phaseEl.className = `phase-badge ${cls}`.trim();
+    }
+
+    // 进度百分比：优先按已处理题数（done+empty+failed），collect 阶段按 cursor 推进
+    const processed = s.done + s.empty + s.failed;
+    const ratio =
+      s.total > 0
+        ? Math.min(1, Math.max(0, (processed > 0 ? processed : s.phase === 'collect' ? s.cursor : 0) / s.total))
+        : 0;
+    const pct = Math.round(ratio * 100);
+    setText('zd-prog-pct', s.total > 0 ? `${processed}/${s.total} · ${pct}%` : `${pct}%`);
+    const fillEl = shadow.querySelector('#zd-prog-fill') as HTMLElement | null;
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
 
     const notesEl = shadow.querySelector('#zd-notes') as HTMLElement | null;
     if (notesEl) {
       const notes = s.notes ?? [];
-      notesEl.textContent = notes.join('\n');
+      notesEl.replaceChildren();
+      for (const n of notes) {
+        const item = document.createElement('div');
+        item.className = 'note-item';
+        item.textContent = n;
+        notesEl.appendChild(item);
+      }
       notesEl.classList.toggle('on', notes.length > 0);
     }
 
     const busy = s.active && (s.phase === 'collect' || s.phase === 'solve' || s.phase === 'fill');
-    ball.classList.toggle('running', busy);
-    tab.classList.toggle('running', busy); // 收起状态也能看出正在跑
-    // 运行中禁用「开始」：早期实现允许重复点击，会重置状态把正在跑的流程腰斩（钱已花）
+    quizBusy = busy;
+    ball.classList.toggle('running', quizBusy || videoBusy);
+    tab.classList.toggle('running', quizBusy || videoBusy);
     const startBtn = shadow.querySelector('#zd-start') as HTMLButtonElement | null;
     if (startBtn) startBtn.disabled = busy;
-    if (busy && !open && !hidden) {
+
+    if (busy && !wasBusy && !open && !hidden) {
       open = true;
       panel.classList.add('open');
+      switchPane('quiz');
     }
+    wasBusy = busy;
+  };
+
+  const renderVideo = (vs: VideoState | null) => {
+    if (!vs) return;
+    currentVideoRate = vs.rate;
+    currentVideoMuted = vs.muted;
+    videoBusy = vs.active;
+
+    const dot = shadow.querySelector('#zd-v-dot');
+    dot?.classList.toggle('on', vs.active || vs.hasVideo);
+
+    const statusEl = shadow.querySelector('#zd-v-status');
+    if (statusEl) {
+      statusEl.textContent = vs.active
+        ? vs.playing
+          ? '连播中'
+          : '准备中'
+        : vs.ended
+          ? '已播完'
+          : vs.hasVideo
+            ? '已就绪'
+            : '待机';
+      statusEl.className = vs.active ? 'v-pill ok' : 'v-pill';
+    }
+    setText('zd-v-count', `已连播 ${vs.completedCount} 节`);
+
+    const ratio = vs.duration > 0 ? Math.min(1, Math.max(0, vs.currentTime / vs.duration)) : 0;
+    const pct = Math.round(ratio * 100);
+    setText('zd-v-time', `${formatTime(vs.currentTime)} / ${formatTime(vs.duration)}`);
+    setText('zd-v-pct', `${pct}%`);
+    const vFill = shadow.querySelector('#zd-v-fill') as HTMLElement | null;
+    if (vFill) vFill.style.width = `${pct}%`;
+
+    // 若当前没有答题任务在跑，则浮球外圈进度环实时显示视频进度
+    if (!quizBusy) {
+      ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
+    }
+    ball.classList.toggle('running', quizBusy || videoBusy);
+    tab.classList.toggle('running', quizBusy || videoBusy);
+
+    shadow.querySelectorAll<HTMLButtonElement>('#zd-v-rates .v-chip[data-rate]').forEach((chip) => {
+      const r = Number(chip.dataset.rate);
+      chip.classList.toggle('active', Math.abs(r - currentVideoRate) < 0.01);
+    });
+    const muteBtn = shadow.querySelector('#zd-v-mute');
+    if (muteBtn) {
+      muteBtn.textContent = currentVideoMuted ? '静音 ✓' : '有声';
+      muteBtn.classList.toggle('active', currentVideoMuted);
+    }
+
+    if (vs.message) setText('zd-v-msg', vs.message);
+
+    const warnEl = shadow.querySelector('#zd-v-warn') as HTMLElement | null;
+    if (warnEl) {
+      warnEl.textContent = vs.warning ?? '';
+      warnEl.classList.toggle('on', Boolean(vs.warning));
+    }
+
+    const vStart = shadow.querySelector('#zd-v-start') as HTMLButtonElement | null;
+    if (vStart) vStart.disabled = vs.active;
   };
 
   // ────────────────────────── 事件接线 ──────────────────────────
   shadow.querySelector('#zd-start')!.addEventListener('click', () => {
     const shape = detectPageShape();
-    const box = shadow.querySelector('#zd-single') as HTMLElement;
-    // 把判定依据显示出来：万一又跑偏，截图就能直接定位
-    // 结构化页面（考试页 / 作业页 dowork / 整卷预览）走同一套解析与回填
-    const style = isExamStylePage() ? '结构化' : '旧版';
-    box.textContent =
-      `检测：${shape.diag} → ` +
-      (shape.mode === 'whole' ? `就地作答（${style}）` : '逐题模式');
-    box.style.color = '#6b7280';
-    box.classList.add('on');
+    const diagBox = shadow.querySelector('#zd-diag') as HTMLElement;
+    const styleLabel = isExamStylePage() ? '结构化' : '旧版';
 
     if (shape.mode === 'whole' && shape.total > 0) {
+      diagBox.textContent = `检测：${shape.diag} → 就地作答（${styleLabel}）`;
+      diagBox.style.color = 'var(--zd-text-muted)';
+      diagBox.classList.add('on');
       void runWholePage();
       return;
     }
-    if (shape.total === 0 && window.top === window && isExamPage()) {
-      box.textContent += ' —— 没检测到题目，请确认页面已加载完成';
-      box.style.color = '#b45309';
+
+    if (shape.mode === 'paged' || isExamPage()) {
+      diagBox.textContent = `检测：${shape.diag} → 逐题模式`;
+      diagBox.style.color = 'var(--zd-text-muted)';
+      diagBox.classList.add('on');
+      if (shape.total === 0) {
+        diagBox.textContent += ' —— 没检测到题目，请确认页面已加载完成';
+        diagBox.style.color = 'var(--zd-warn)';
+        return;
+      }
+      void sendToBackground('RUN_CMD', 'start').catch((err: unknown) => {
+        diagBox.textContent += ` —— 启动失败：${(err as Error).message}`;
+        diagBox.style.color = 'var(--zd-err)';
+      });
       return;
     }
-    // ★ 必须 catch：否则后台路由失败时会静默无反应（最难排查的情况）
-    void sendToBackground('RUN_CMD', 'start').catch((err: unknown) => {
-      box.textContent += ` —— 启动失败：${(err as Error).message}`;
-      box.style.color = '#b91c1c';
-      box.classList.add('on');
+
+    diagBox.textContent = '检测：顶层无题，已向答题子页面发送开始指令…';
+    diagBox.style.color = 'var(--zd-text-muted)';
+    diagBox.classList.add('on');
+    void sendToBackground('CMD_START', undefined).catch((err: unknown) => {
+      diagBox.textContent = `启动失败：${(err as Error).message}`;
+      diagBox.style.color = 'var(--zd-err)';
     });
   });
 
   shadow.querySelector('#zd-stop')!.addEventListener('click', () => {
     stopWholePage();
-    void sendToBackground('RUN_CMD', 'stop');
+    void sendToBackground('RUN_CMD', 'stop').catch(() => {});
+    void sendToBackground('CMD_STOP', undefined).catch(() => {});
   });
 
   const singleBtn = shadow.querySelector('#zd-current') as HTMLButtonElement;
@@ -370,15 +1020,19 @@ export function startShell(): void {
   singleBtn.addEventListener('click', async () => {
     singleBtn.disabled = true;
     singleMsg.textContent = '正在求解本题…';
-    singleMsg.style.color = '#6b7280';
+    singleMsg.style.color = 'var(--zd-text-muted)';
     singleMsg.classList.add('on');
     try {
-      const r = await solveCurrentQuestion();
+      const shape = detectPageShape();
+      const r =
+        shape.total > 0 || isExamPage()
+          ? await solveCurrentQuestion()
+          : await sendToBackground('CMD_SINGLE', undefined);
       singleMsg.textContent = r.message;
-      singleMsg.style.color = r.ok ? '#059669' : '#b45309';
+      singleMsg.style.color = r.ok ? 'var(--zd-ok)' : 'var(--zd-warn)';
     } catch (err) {
       singleMsg.textContent = `出错了：${(err as Error).message}`;
-      singleMsg.style.color = '#b91c1c';
+      singleMsg.style.color = 'var(--zd-err)';
     } finally {
       singleBtn.disabled = false;
     }
@@ -387,6 +1041,67 @@ export function startShell(): void {
   onMessage('ENGINE_STATE', async (state) => {
     render(state);
     return { ok: true };
+  });
+
+  onMessage('VIDEO_STATE', async (state) => {
+    renderVideo(state);
+    return { ok: true };
+  });
+
+  // ── 视频助手事件接线 ──
+  shadow.querySelector('#zd-v-start')?.addEventListener('click', () => {
+    void sendToBackground('VIDEO_CMD', {
+      action: 'start',
+      rate: currentVideoRate,
+      muted: currentVideoMuted,
+    }).catch((err: unknown) => {
+      setText('zd-v-msg', `启动失败：${(err as Error).message}`);
+    });
+  });
+
+  shadow.querySelector('#zd-v-stop')?.addEventListener('click', () => {
+    void sendToBackground('VIDEO_CMD', { action: 'stop' }).catch(() => {});
+  });
+
+  shadow.querySelectorAll<HTMLButtonElement>('#zd-v-rates .v-chip[data-rate]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const rate = Number(chip.dataset.rate);
+      if (!Number.isFinite(rate)) return;
+      currentVideoRate = rate;
+      shadow.querySelectorAll<HTMLButtonElement>('#zd-v-rates .v-chip[data-rate]').forEach((c) => {
+        c.classList.toggle('active', c === chip);
+      });
+      void sendToBackground('VIDEO_CMD', { action: 'setRate', rate }).catch(() => {});
+    });
+  });
+
+  shadow.querySelector('#zd-v-mute')?.addEventListener('click', () => {
+    currentVideoMuted = !currentVideoMuted;
+    const muteBtn = shadow.querySelector('#zd-v-mute');
+    if (muteBtn) {
+      muteBtn.textContent = currentVideoMuted ? '静音 ✓' : '有声';
+      muteBtn.classList.toggle('active', currentVideoMuted);
+    }
+    void sendToBackground('VIDEO_CMD', { action: 'setMute', muted: currentVideoMuted }).catch(() => {});
+  });
+
+  shadow.querySelector('#zd-v-next')?.addEventListener('click', async () => {
+    if (isStudyPage()) {
+      const target = findNextChapterTarget(document);
+      if (!target) {
+        setText('zd-v-msg', '已到达最后一节（未找到更多未完成章节）');
+        return;
+      }
+      target.el.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
+      target.el.click();
+      setText('zd-v-msg', `已切换到：${target.label}`);
+      return;
+    }
+    const res = await sendToBackground('CHAPTER_NEXT', undefined).catch((err: unknown) => ({
+      ok: false,
+      message: (err as Error).message,
+    }));
+    setText('zd-v-msg', res.message);
   });
 
   // ────────────────────────── 初始化 ──────────────────────────
@@ -401,9 +1116,12 @@ export function startShell(): void {
     pos.x = typeof saved.x === 'number' ? saved.x : window.innerWidth - BALL - MARGIN;
     pos.y = typeof saved.y === 'number' ? saved.y : window.innerHeight - BALL - MARGIN;
     layout();
-    host.style.opacity = '1'; // 位置算好后再显示，避免看到"跳一下"
+    host.style.opacity = '1';
     void sendToBackground('QUERY_STATE', undefined)
       .then((r) => render((r as { state: RunState | null }).state))
+      .catch(() => {});
+    void sendToBackground('QUERY_VIDEO_STATE', undefined)
+      .then((r) => renderVideo((r as { state: VideoState | null }).state))
       .catch(() => {});
   })();
 }

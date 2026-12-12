@@ -32,6 +32,12 @@ export interface Settings {
   // ── 行为 ──
   autoRun: boolean;          // 检测到整卷后自动开始
   autoSubmit: boolean;       // ⚠️ 默认关闭：自动点「提交」是不可逆动作
+
+  // ── 视频连播助手 ──
+  videoRate: number;         // 默认倍速 0.5 ~ 2.0
+  videoMuted: boolean;       // 默认静音（符合浏览器自动播放策略）
+  videoAutoNext: boolean;    // 播完自动切换下一个任务点/章节
+  videoAutoStart: boolean;   // 进入学习页自动开始连播
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -56,4 +62,9 @@ export const DEFAULT_SETTINGS: Settings = {
 
   autoRun: true,
   autoSubmit: false,
+
+  videoRate: 1.5,
+  videoMuted: true,
+  videoAutoNext: true,
+  videoAutoStart: false,
 };

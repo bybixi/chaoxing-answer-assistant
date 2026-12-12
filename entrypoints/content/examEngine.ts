@@ -11,7 +11,7 @@ import { fillUEditor } from './fill/ueditor';
  * 关键事实：考试页每切一题就整页跳转（getTheQuestionByStart → location.href=&start=N），
  * 本文件每次页面加载都会重新执行一遍。所以这里**不持有任何跨题状态**：
  *   - 收到 PARSE → 解析当前题 → 上报 → 按 SW 指令切下一题（本页面随之销毁）
- *   - 收到 FILL  → 取答案 → 回填 + 读回校验 → 上报结果 → 切下一题
+ *   - 收到 FILL  → 取答案 → 回填 + 读回校验 → 上报结果 → 由 FILL_RESULT 返回的 goto 决定是否切下一题
  * 循环靠「页面刷新 + SW 续命」自然推进。
  */
 export function startExamEngine(): void {
@@ -24,7 +24,7 @@ export function startExamEngine(): void {
   let busy = false;
 
   // 报到；若 SW 侧 run 进行中，会立刻收到 WORK_STEP（跨导航续命）
-  void sendToBackground('WORK_HELLO', undefined).catch(() => {});
+  void sendToBackground('WORK_HELLO', { mode: 'exam-paged' }).catch(() => {});
 
   onMessage('WORK_STEP', async (cmd) => {
     if (busy) return { ok: true };
@@ -55,20 +55,15 @@ export function startExamEngine(): void {
 
   /**
    * 切到答题卡上的第 index 题（调用后整页跳转，本上下文即将销毁）。
-   *
-   * ⚠️ 只有 li.click() 一条路可走：内容脚本跑在 **isolated world**，
-   * `window.getTheQuestionByStart` 是页面 MAIN world 的函数，这里恒为 undefined
-   * ——早期代码写了这条"主分支"其实永远不可达，属死代码，已删除。
-   *
-   * 答题卡缺项时**必须上报**：早期 `li?.click()` 在 li 为 undefined 时是静默无操作，
-   * 表现为整卷卡死且没有任何提示。
+   * ★ 只有 li.click() 一条路可走：内容脚本跑在 isolated world。
+   * 答题卡缺项时通过 NAV_ERROR 上报（无论是采集还是回填阶段都能立刻终止报错）。
    */
-  async function navigateTo(index: number): Promise<void> {
+  async function navigateTo(index: number, phase: 'collect' | 'fill'): Promise<void> {
     const li = document.querySelectorAll<HTMLElement>('li[data-asq]')[index];
     if (!li) {
-      await sendToBackground('FILL_RESULT', {
-        qid: 'nav_fail',
-        kind: 'failed',
+      await sendToBackground('NAV_ERROR', {
+        phase,
+        index,
         reason: `答题卡上找不到第 ${index + 1} 项，无法切题（当前题未处理）`,
       }).catch(() => {});
       return;
@@ -110,7 +105,7 @@ export function startExamEngine(): void {
       paperIndex,
     }).catch(() => ({ goto: null as number | null }));
 
-    if (res.goto != null) await navigateTo(res.goto);
+    if (res.goto != null) await navigateTo(res.goto, 'collect');
     // goto == null：采集结束，SW 自己进入 solve 阶段
   }
 
@@ -118,26 +113,46 @@ export function startExamEngine(): void {
   async function doFill(cursor: number): Promise<void> {
     const el = await currentEl();
     if (!el) {
-      await sendToBackground('FILL_RESULT', { qid: `unknown_${cursor}`, kind: 'failed', reason: '题目容器未渲染' }).catch(() => {});
+      const res = await sendToBackground('FILL_RESULT', {
+        qid: `unknown_${cursor}`,
+        paperIndex: cursor,
+        kind: 'failed',
+        reason: '题目容器未渲染',
+      }).catch(() => ({ ok: true as const, goto: null as number | null }));
+      if (res.goto != null) await navigateTo(res.goto, 'fill');
       return;
     }
     const qid = el.getAttribute('data') ?? '';
     const paperIndex = currentPaperIndex();
-    const req = await sendToBackground('FILL_REQUEST', { qid, paperIndex }).catch(() => ({ answer: null as null, reason: '通信失败', goto: null as number | null }));
+    const req = await sendToBackground('FILL_REQUEST', { qid, paperIndex }).catch(() => ({
+      answer: null as null,
+      reason: '通信失败',
+      goto: null as number | null,
+    }));
+
+    let kind: 'filled' | 'empty' | 'failed' = 'empty';
+    let reason: string | undefined = req.reason;
 
     if (req.answer) {
-      const parsed = parseCurrentExamQuestion({ qid, index: cursor }, el);
+      const parsed = parseCurrentExamQuestion({ qid, index: paperIndex }, el);
       if (parsed) {
         const r = await fillOne(parsed, req.answer as Answer);
-        await sendToBackground('FILL_RESULT', { qid, kind: r.ok ? 'filled' : 'failed', reason: r.reason }).catch(() => {});
+        kind = r.ok ? 'filled' : 'failed';
+        reason = r.reason;
       } else {
-        await sendToBackground('FILL_RESULT', { qid, kind: 'failed', reason: '回填阶段解析失败' }).catch(() => {});
+        kind = 'failed';
+        reason = '回填阶段解析失败';
       }
-    } else {
-      await sendToBackground('FILL_RESULT', { qid, kind: 'empty', reason: req.reason }).catch(() => {});
     }
 
-    if (req.goto != null) await navigateTo(req.goto);
+    const res = await sendToBackground('FILL_RESULT', {
+      qid,
+      paperIndex,
+      kind,
+      reason,
+    }).catch(() => ({ ok: true as const, goto: null as number | null }));
+
+    if (res.goto != null) await navigateTo(res.goto, 'fill');
   }
 
   async function fillOne(parsed: ParsedQuestion, answer: Answer) {

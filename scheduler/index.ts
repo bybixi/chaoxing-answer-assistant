@@ -47,6 +47,31 @@ export interface SchedulerHooks<T> {
   }) => void;
 }
 
+class CancelledError extends Error {
+  constructor() {
+    super('调度器已停止');
+    this.name = 'CancelledError';
+  }
+}
+
+/** 可被 AbortSignal 立即中断的睡眠 */
+export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CancelledError());
+  if (ms <= 0) return Promise.resolve();
+  if (!signal) return sleep(ms);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CancelledError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** 钩子异常不能让整轮调度崩掉 —— 吞掉并告警 */
 async function safeAwait(fn: (() => void | Promise<void>) | undefined): Promise<void> {
   if (!fn) return;
@@ -59,6 +84,7 @@ async function safeAwait(fn: (() => void | Promise<void>) | undefined): Promise<
 
 export class Scheduler<T> {
   private stopped = false;
+  private abortCtrl: AbortController | null = null;
   private readonly semaphore: Semaphore;
   private readonly limiter: RateLimiter;
 
@@ -69,6 +95,7 @@ export class Scheduler<T> {
 
   stop(): void {
     this.stopped = true;
+    this.abortCtrl?.abort();
   }
 
   get isStopped(): boolean {
@@ -80,6 +107,9 @@ export class Scheduler<T> {
     hooks: SchedulerHooks<T> = {},
   ): Promise<Map<string, TaskRecord<T>>> {
     this.stopped = false;
+    this.abortCtrl = new AbortController();
+    const signal = this.abortCtrl.signal;
+
     const results = new Map<string, TaskRecord<T>>();
     for (const t of tasks)
       results.set(t.id, { id: t.id, status: 'pending' });
@@ -99,7 +129,7 @@ export class Scheduler<T> {
           results.get(task.id)!.status = 'skipped';
           continue;
         }
-        const p = this.execute(task, results, hooks).finally(() => {
+        const p = this.execute(task, results, hooks, signal).finally(() => {
           inFlight.delete(p);
           this.semaphore.release();
         });
@@ -121,40 +151,55 @@ export class Scheduler<T> {
     task: TaskInput<T>,
     results: Map<string, TaskRecord<T>>,
     hooks: SchedulerHooks<T>,
+    signal: AbortSignal,
   ): Promise<void> {
     const record = results.get(task.id)!;
     record.status = 'running';
 
     try {
-      // 0. 被 stop 后不再发起新请求（否则已进入抖动等待的任务醒来仍会打出去）
-      if (this.stopped) {
+      // 0. 被 stop 后不再发起新请求
+      if (this.stopped || signal.aborted) {
         record.status = 'skipped';
         return;
       }
 
-      // 1. 随机抖动间隔
+      // 1. 随机抖动间隔（可被 stop 立即中断）
       const gap = randInt(this.opts.minGapMs, Math.max(this.opts.minGapMs, this.opts.maxGapMs));
-      await sleep(gap);
-      if (this.stopped) {
+      await sleepAbortable(gap, signal);
+      if (this.stopped || signal.aborted) {
         record.status = 'skipped';
         return;
       }
 
-      // 2. 滑动窗口限流
-      await this.limiter.acquire();
+      // 2. 滑动窗口限流（可被 stop 立即中断，且返回后二次检查 stopped）
+      await this.limiter.acquire(signal);
+      if (this.stopped || signal.aborted) {
+        record.status = 'skipped';
+        return;
+      }
 
-      // 3. 指数退避重试（仅网络/限流类错误）
+      // 3. 指数退避重试（仅网络/限流/超时类错误，退避期间可被 stop 中断）
       const value = await withRetry(task.run, {
         retries: this.opts.retries,
         baseDelayMs: 1000,
         shouldRetry: isRetryableError,
+        signal,
       });
+
+      if (this.stopped || signal.aborted) {
+        record.status = 'skipped';
+        return;
+      }
 
       record.status = 'done';
       record.value = value;
       // ★ await：钩子里通常是异步回填，不等它会导致"已完成"提前广播、统计错账
       await safeAwait(() => hooks.onTaskDone?.(task.id, value));
     } catch (err) {
+      if (err instanceof CancelledError || this.stopped || signal.aborted) {
+        record.status = 'skipped';
+        return;
+      }
       record.status = 'failed';
       record.error = String((err as Error)?.message ?? err);
       await safeAwait(() => hooks.onTaskFailed?.(task.id, record.error!));
@@ -205,8 +250,9 @@ export class RateLimiter {
     private readonly windowMs = 60_000,
   ) {}
 
-  async acquire(): Promise<void> {
+  async acquire(signal?: AbortSignal): Promise<void> {
     for (;;) {
+      if (signal?.aborted) throw new CancelledError();
       const now = Date.now();
       this.stamps = this.stamps.filter((t) => now - t < this.windowMs);
       if (this.stamps.length < this.maxPerWindow) {
@@ -214,7 +260,7 @@ export class RateLimiter {
         return;
       }
       const waitMs = this.windowMs - (now - this.stamps[0]) + 10;
-      await sleep(Math.min(waitMs, 2000));
+      await sleepAbortable(Math.min(waitMs, 2000), signal);
     }
   }
 }
@@ -226,32 +272,43 @@ export interface RetryOptions {
   jitterMs?: number;
   shouldRetry: (err: unknown) => boolean;
   onRetry?: (attempt: number, delayMs: number, err: unknown) => void;
+  signal?: AbortSignal;
 }
 
-/** 指数退避重试：1s → 2s → 4s …（各加随机抖动） */
+/** 指数退避重试：1s → 2s → 4s …（各加随机抖动，支持 AbortSignal 立即中断） */
 export async function withRetry<T>(
   fn: (attempt: number) => Promise<T>,
   opts: RetryOptions,
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    if (opts.signal?.aborted) throw new CancelledError();
     try {
       return await fn(attempt);
     } catch (err) {
+      if (err instanceof CancelledError || opts.signal?.aborted) throw err;
       if (attempt >= opts.retries || !opts.shouldRetry(err)) throw err;
       const delay =
         Math.min(opts.maxDelayMs ?? 8000, opts.baseDelayMs * 2 ** attempt) +
         Math.random() * (opts.jitterMs ?? 250);
       opts.onRetry?.(attempt + 1, delay, err);
-      await sleep(delay);
+      await sleepAbortable(delay, opts.signal);
     }
   }
 }
 
-/** 429 / 5xx / 网络类错误才重试；4xx（鉴权、参数错）重试也没用 */
+/**
+ * 408 / 429 / 5xx / 网络 / 超时类错误才重试；4xx（鉴权、参数错）重试也没用。
+ * 注意：必须同时检查 err.name（AbortSignal.timeout 抛出的 DOMException
+ * 只有 name="TimeoutError"，message 为 "signal timed out"）。
+ */
 export function isRetryableError(err: unknown): boolean {
+  const name = typeof err === 'object' && err !== null && 'name' in err ? String((err as { name: unknown }).name) : '';
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  if (name === 'CancelledError') return false;
+
   const msg = String((err as Error)?.message ?? err);
-  if (/\b(429|500|502|503|504)\b/.test(msg)) return true;
-  if (/network|fetch|timeout|aborted|ECONN|Failed to fetch/i.test(msg)) return true;
+  if (/(?:^|\bHTTP\s+)(408|429|500|502|503|504|520|522|524)\b/i.test(msg)) return true;
+  if (/network|fetch|timed?\s*out|aborted|ECONN|Failed to fetch/i.test(msg)) return true;
   return false;
 }
 

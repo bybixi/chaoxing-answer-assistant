@@ -1,57 +1,30 @@
 import type { ParsedQuestion } from '../../../shared/types/question';
-import { setNativeValue } from './nativeEvents';
+import { setNativeValue, tick } from './nativeEvents';
 import type { FillResult } from './radio';
 
 /**
- * 简答题 = UEditor 富文本（学习通特有，设计文档 §2.4）。
- * 直接给 textarea.value 赋值完全无效 —— UEditor 早已把输入区换成了 iframe。
+ * 简答题 = UEditor 富文本或原生 textarea（学习通不同版本有差异）。
+ * 直接给隐藏 textarea.value 赋值对 UEditor 无效 —— UEditor 把输入区放在 iframe 里。
  *
- * 三级降级：
- *  1. UE.getEditor(id).setContent()          —— 全局 UE 对象可用时最干净
- *  2. 直接写编辑器 iframe 的 body.innerHTML   —— 编辑器实例拿不到时
- *  3. TODO: chrome.debugger → CDP Input.insertText（需 settings.debuggerFallback，
- *     且 debugger 与 DevTools 互斥，实现时再补）
+ * 策略：
+ *  1. 精确定位本题容器内的 UEditor iframe，写入 body.innerHTML + 派发完整事件 + 同步底层 mirror textarea；
+ *  2. 若无 UEditor iframe，回退查找本题内可见原生 <textarea>，原生 setter 写入 + blur + 读回校验。
  */
 export async function fillUEditor(
   parsed: ParsedQuestion,
   text: string,
 ): Promise<FillResult> {
-  // ── 第一级：全局 UE 对象 ──
-  const w = window as unknown as {
-    UE?: { getEditor?: (id: string) => UEditorInstance | undefined; instances?: Record<string, UEditorInstance> };
-  };
-  type UEditorInstance = {
-    setContent: (html: string) => void;
-    getContent?: () => string;
-    ready?: boolean;
-  };
+  // ── 1. UEditor iframe（限定在本题容器内精确查找） ──
+  const iframe =
+    (parsed.editorId
+      ? parsed.element.querySelector<HTMLIFrameElement>(
+          `iframe[id="${CSS.escape(parsed.editorId)}"]`,
+        )
+      : null) ??
+    parsed.element.querySelector<HTMLIFrameElement>(
+      '.edui-editor-iframeholder iframe, iframe[id^="ueditor"], iframe[id^="editor"]',
+    );
 
-  const trySet = (ed: UEditorInstance | undefined): boolean => {
-    if (!ed || typeof ed.setContent !== 'function') return false;
-    try {
-      ed.setContent(text);
-      const readBack = typeof ed.getContent === 'function' ? (ed.getContent() ?? '') : '';
-      return readBack.replace(/<[^>]*>/g, '').trim().length > 0;
-    } catch {
-      return false;
-    }
-  };
-
-  // 1a. 用解析阶段探测到的 id
-  if (parsed.editorId && w.UE?.getEditor) {
-    if (trySet(w.UE.getEditor(parsed.editorId))) return { ok: true };
-  }
-  // 1b. 遍历所有已注册的 UEditor 实例（按容器就近原则太复杂，先取第一个空实例）
-  if (w.UE?.instances) {
-    for (const id of Object.keys(w.UE.instances)) {
-      if (trySet(w.UE.instances[id])) return { ok: true };
-    }
-  }
-
-  // ── 第二级：直接写编辑器 iframe 的 body ──
-  const iframe = parsed.element.querySelector<HTMLIFrameElement>(
-    'iframe.edui-editor-iframeholder iframe, iframe[id^="ueditor"], iframe[id^="editor"], iframe',
-  );
   if (iframe) {
     try {
       const doc = iframe.contentDocument;
@@ -59,22 +32,23 @@ export async function fillUEditor(
         const html = `<p>${escapeHtml(text)}</p>`;
         doc.body.innerHTML = html;
 
-        // ★ UEditor 只在特定事件下才把 iframe 内容同步回它的底层 textarea，
-        //   而提交时读的是那个 textarea —— 只派发 input 有可能"看着填上、提交为空"。
-        //   因此补 keyup/change/blur（blur 是最常触发同步的时机），
-        //   并直接把底层 textarea 一起写上，作为双保险。
         for (const type of ['input', 'keyup', 'change', 'blur']) {
           doc.body.dispatchEvent(new Event(type, { bubbles: true }));
         }
         iframe.dispatchEvent(new Event('change', { bubbles: true }));
 
         const mirror = parsed.element.querySelector<HTMLTextAreaElement>(
-          'textarea[id^="ueditor"], textarea.edui-default, textarea[name^="ueditor"]',
+          'textarea[id^="ueditor"], textarea.edui-default, textarea[name^="ueditor"], textarea[name^="answer"]',
         );
-        if (mirror) setNativeValue(mirror, html);
+        if (mirror) {
+          setNativeValue(mirror, html);
+          mirror.dispatchEvent(new Event('blur', { bubbles: true }));
+        }
+        await tick();
 
         const readBack = (doc.body.textContent ?? '').trim();
-        if (readBack.includes(text.trim().slice(0, 20))) {
+        const probe = text.trim().slice(0, 20);
+        if (probe && readBack.includes(probe)) {
           return mirror
             ? { ok: true, reason: undefined }
             : {
@@ -88,9 +62,29 @@ export async function fillUEditor(
     }
   }
 
+  // ── 2. 可见原生 textarea 兜底 ──
+  const textarea = Array.from(
+    parsed.element.querySelectorAll<HTMLTextAreaElement>('textarea'),
+  ).find((ta) => ta.offsetParent !== null && !ta.id.startsWith('ueditor'));
+
+  if (textarea) {
+    textarea.scrollIntoView({ block: 'center' });
+    textarea.focus();
+    setNativeValue(textarea, text);
+    textarea.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+    textarea.dispatchEvent(new Event('blur', { bubbles: true }));
+    textarea.blur();
+    await tick();
+
+    if (textarea.value.trim() === text.trim()) {
+      return { ok: true };
+    }
+    return { ok: false, reason: '简答题文本框写入后未生效' };
+  }
+
   return {
     ok: false,
-    reason: 'UEditor 回填失败（未找到可用的编辑器实例；该路径尚未在真实作业页验证过）',
+    reason: '简答题回填失败（未找到可用编辑器或文本框）',
   };
 }
 

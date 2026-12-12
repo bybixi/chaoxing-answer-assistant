@@ -62,18 +62,26 @@ export function validateAnswer(q: Question, a: Answer | null): ValidateResult {
 
 /**
  * 判断两份答案是否等价（用于复核结论比照）。
- * 判断题/单选题看选项集合，填空题看逐空文本，简答题看去空白后的文本。
+ * - 单选/多选/判断：按去重排序后的选项集合比对（顺序无关）
+ * - 填空题：严格按空位顺序逐空比对（顺序敏感，不可排序！）
+ * - 简答题：去空白后比对
  */
 export function isSameAnswer(a: Answer, b: Answer, type: Question['type']): boolean {
-  const norm = (arr?: string[]) =>
-    [...(arr ?? [])].map((s) => String(s).trim().toLowerCase()).sort().join('|');
+  const normSet = (arr?: string[]) =>
+    [...new Set((arr ?? []).map((s) => String(s).trim().toLowerCase()))].sort().join('|');
+  const normSeq = (arr?: string[]) =>
+    (arr ?? []).map((s) => String(s).trim().toLowerCase());
+
   switch (type) {
     case 'single':
     case 'multiple':
     case 'judge':
-      return norm(a.selections) === norm(b.selections);
-    case 'blank':
-      return norm(a.blanks) === norm(b.blanks);
+      return normSet(a.selections) === normSet(b.selections);
+    case 'blank': {
+      const la = normSeq(a.blanks);
+      const lb = normSeq(b.blanks);
+      return la.length === lb.length && la.every((v, i) => v === lb[i]);
+    }
     case 'short':
       return (a.essay ?? '').replace(/\s+/g, '') === (b.essay ?? '').replace(/\s+/g, '');
     default:
@@ -81,9 +89,18 @@ export function isSameAnswer(a: Answer, b: Answer, type: Question['type']): bool
   }
 }
 
+function cleanChoiceToken(raw: string): string {
+  const t = raw.trim();
+  // 去掉模型偶尔顺手带出的 "A." / "A、" / "A)" 后缀
+  const letter = t.match(/^([A-Za-z])\s*[.、．:：)]?$/);
+  if (letter) return letter[1].toUpperCase();
+  return t;
+}
+
 /**
  * 把模型输出的宽松 JSON 规范化成 Answer。
- * 兼容常见畸形：answers/blanks/essay 字段名漂移、selections 给成字符串、判断题给「正确/错误/√/×」等。
+ * 兼容常见畸形：answers/blanks/essay 字段名漂移、selections 给成字符串或合写字母、
+ * 判断题给「正确/错误/√/×」、单空填空不误拆逗号等。
  */
 export function normalizeAnswer(
   raw: Record<string, unknown>,
@@ -96,23 +113,86 @@ export function normalizeAnswer(
   const conf = Number(raw.confidence ?? raw.score ?? 0.5);
   answer.confidence = Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0.5;
 
-  const sel = (raw.selections ?? raw.selected ?? raw.answer ?? raw.choice) as unknown;
-  if (typeof sel === 'string') answer.selections = [sel.trim()];
-  else if (Array.isArray(sel)) answer.selections = sel.map((s) => String(s).trim());
+  // 若模型把答案统一放进 `answer` 字段，按题型分流
+  const selRaw =
+    raw.selections ??
+    raw.selected ??
+    raw.choice ??
+    (q.type === 'single' || q.type === 'multiple' || q.type === 'judge' ? raw.answer : undefined);
 
-  const blanks = (raw.blanks ?? raw.fills ?? raw.answers) as unknown;
-  if (Array.isArray(blanks)) answer.blanks = blanks.map((b) => String(b ?? '').trim());
-  else if (typeof blanks === 'string' && blanks.trim())
-    answer.blanks = blanks.split(/[,，;；]/).map((s) => s.trim());
+  if (typeof selRaw === 'string' && selRaw.trim()) {
+    answer.selections = [cleanChoiceToken(selRaw)];
+  } else if (Array.isArray(selRaw)) {
+    answer.selections = selRaw
+      .map((s) => cleanChoiceToken(String(s ?? '')))
+      .filter((s) => s.length > 0);
+  }
 
-  const essay = (raw.essay ?? raw.text ?? raw.answerText) as unknown;
-  if (typeof essay === 'string') answer.essay = essay;
+  // 多选题兼容：模型把多个单字母合并写成 "AC" / "A,C" / "A C"
+  if (q.type === 'multiple' && answer.selections?.length === 1) {
+    const only = answer.selections[0];
+    const allSingleLetters =
+      q.options.length > 0 && q.options.every((o) => /^[A-Za-z]$/.test(o.key));
+    if (allSingleLetters) {
+      if (/^[A-Za-z]{2,}$/.test(only)) {
+        answer.selections = [...only.toUpperCase()];
+      } else if (/^[A-Za-z](?:[\s,，、;；]+[A-Za-z])+$/.test(only)) {
+        answer.selections = only
+          .split(/[\s,，、;；]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+      }
+    }
+  }
+
+  // 选择题去重（保持原序）
+  if (
+    (q.type === 'single' || q.type === 'multiple') &&
+    answer.selections &&
+    answer.selections.length > 0
+  ) {
+    answer.selections = [...new Set(answer.selections)];
+  }
+
+  const blanksRaw =
+    raw.blanks ?? raw.fills ?? raw.answers ?? (q.type === 'blank' ? raw.answer : undefined);
+  const expectedBlankCount = q.blankCount > 0 ? q.blankCount : 1;
+  if (Array.isArray(blanksRaw)) {
+    answer.blanks = blanksRaw.map((b) => String(b ?? '').trim());
+  } else if (typeof blanksRaw === 'string' && blanksRaw.trim()) {
+    if (expectedBlankCount <= 1) {
+      // 单空题：绝不按逗号拆分（否则 "3,000" / "a, b" 会被误拆成多空）
+      answer.blanks = [blanksRaw.trim()];
+    } else {
+      const parts = blanksRaw.split(/[,，;；]/).map((s) => s.trim());
+      answer.blanks = parts.length === expectedBlankCount ? parts : [blanksRaw.trim()];
+    }
+  }
+
+  const essayRaw =
+    raw.essay ?? raw.text ?? raw.answerText ?? (q.type === 'short' ? raw.answer : undefined);
+  if (typeof essayRaw === 'string') answer.essay = essayRaw;
 
   // 判断题归一化：把「正确/错误/√/×/T/F/true/false」统一成 对/错
   if (q.type === 'judge' && answer.selections?.length === 1) {
     const s = answer.selections[0];
-    if (/^(对|正确|√|T|true|A)$/i.test(s)) answer.selections = ['对'];
-    else if (/^(错|错误|×|x|F|false|B)$/i.test(s)) answer.selections = ['错'];
+    if (/^(对|正确|√|✓|T|true|是|Y|yes)$/i.test(s)) {
+      answer.selections = ['对'];
+    } else if (/^(错|错误|×|✗|x|F|false|否|N|no)$/i.test(s)) {
+      answer.selections = ['错'];
+    } else if (/^[AB]$/i.test(s)) {
+      // 仅当选项没有明确把 A 标成错/B 标成对时才按默认 A=对, B=错 兜底
+      const optA = q.options.find((o) => /^A$/i.test(o.key));
+      const optB = q.options.find((o) => /^B$/i.test(o.key));
+      const swapped =
+        (optA && /^(错|错误|×)/.test(optA.text)) ||
+        (optB && /^(对|正确|√)/.test(optB.text));
+      if (swapped) {
+        answer.selections = /^A$/i.test(s) ? ['错'] : ['对'];
+      } else {
+        answer.selections = /^A$/i.test(s) ? ['对'] : ['错'];
+      }
+    }
   }
 
   return answer;

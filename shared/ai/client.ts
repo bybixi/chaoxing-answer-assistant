@@ -1,12 +1,14 @@
 import { buildRetryPrompt, buildReviewPrompt, buildSystemPrompt, buildUserPrompt } from './prompt';
 import { isSameAnswer, normalizeAnswer, validateAnswer } from './validate';
 import { decideReviewOutcome } from './reviewDecision';
+import { extractJson } from './extractJson';
 import { AI_TIMEOUT_MS, requestWithRetry } from './request';
 import { fetchImagesAsDataUrls } from '../imageFetch';
 import { getSettings } from '../storage';
-import type { SolveResult } from '../types/question';
-import type { Answer, Question } from '../types/question';
+import type { Answer, Question, SolveResult } from '../types/question';
 import type { Settings } from '../types/settings';
+
+export { extractJson };
 
 /**
  * AI 求解（设计文档 §5.6）：只在 SW 里运行。
@@ -27,6 +29,11 @@ type ChatMessage = {
   content: string | Array<Record<string, unknown>>;
 };
 
+type RequestStyle = 'both' | 'thinking-only' | 'effort-only' | 'plain-temp0' | 'plain-bare';
+
+/** 按端点+模型记忆有效的思考参数风格，避免后续题目反复 400 降级往返 */
+const styleCache = new Map<string, RequestStyle>();
+
 function joinUrl(base: string, path: string): string {
   const b = base.replace(/\/+$/, '');
   if (/\/chat\/completions$/.test(b)) return b; // 用户直接粘了完整端点
@@ -35,21 +42,50 @@ function joinUrl(base: string, path: string): string {
   return `${b}${path}`;
 }
 
+function buildRequestBody(
+  model: string,
+  messages: ChatMessage[],
+  style: RequestStyle,
+  effort: string,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { model, messages, stream: false };
+  switch (style) {
+    case 'both':
+      body.thinking = { type: 'enabled' };
+      body.reasoning_effort = effort || 'high';
+      break;
+    case 'thinking-only':
+      body.thinking = { type: 'enabled' };
+      break;
+    case 'effort-only':
+      body.reasoning_effort = effort || 'high';
+      break;
+    case 'plain-temp0':
+      body.temperature = 0;
+      break;
+    case 'plain-bare':
+      break;
+  }
+  return body;
+}
+
 async function chatCompletion(
   s: Settings,
   messages: ChatMessage[],
   model: string,
 ): Promise<{ content: string; reasoning: string }> {
   const url = joinUrl(s.apiBase, '/v1/chat/completions');
-  const body: Record<string, unknown> = { model, messages, stream: false };
-  if (s.thinking) {
-    // 思考模式（DeepSeek 官方参数，实测 deepseek-chat 可用）
-    // 注意：思考模式不支持 temperature（传了不报错但不生效），故不传
-    body.thinking = { type: 'enabled' };
-    body.reasoning_effort = s.thinkingEffort || 'high';
-  } else {
-    body.temperature = 0; // 非思考模式：温度 0（准确率第一道关）
-  }
+  const effort = s.thinkingEffort || 'high';
+  const cacheKey = `${url}::${model}::${s.thinking ? effort : 'std'}`;
+
+  const defaultOrder: RequestStyle[] = s.thinking
+    ? ['both', 'thinking-only', 'effort-only', 'plain-temp0', 'plain-bare']
+    : ['plain-temp0', 'plain-bare'];
+
+  const cached = styleCache.get(cacheKey);
+  const styles = cached
+    ? [cached, ...defaultOrder.filter((st) => st !== cached)]
+    : defaultOrder;
 
   const doFetch = (b: Record<string, unknown>) =>
     fetch(url, {
@@ -60,23 +96,28 @@ async function chatCompletion(
       },
       body: JSON.stringify(b),
       // ★ 必须带超时：无超时的话一次卡死的请求会让整个流程永远 in-flight
-      //   （逐题模式表现为"卡在并发求解中"，就地模式表现为计数不动）
       signal: AbortSignal.timeout(AI_TIMEOUT_MS),
     });
 
-  let res = await doFetch(body);
-  if (!res.ok && s.thinking && res.status === 400) {
-    // 某些 OpenAI 兼容端点不认识 thinking/reasoning_effort → 去掉重试一次
-    delete body.thinking;
-    delete body.reasoning_effort;
-    body.temperature = 0;
-    res = await doFetch(body);
+  let res: Response | null = null;
+  let usedStyle: RequestStyle = styles[0];
+  for (let i = 0; i < styles.length; i++) {
+    usedStyle = styles[i];
+    res = await doFetch(buildRequestBody(model, messages, usedStyle, effort));
+    if (res.ok) {
+      styleCache.set(cacheKey, usedStyle);
+      break;
+    }
+    // 只有 400/422 参数兼容错误才继续降级尝试，401/403/429/5xx 直接退出交给重试或报错
+    if (res.status !== 400 && res.status !== 422) break;
   }
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`HTTP ${res.status} ${text.slice(0, 200)}`);
+  if (!res || !res.ok) {
+    const text = res ? await res.text().catch(() => '') : '';
+    const status = res?.status ?? 0;
+    throw new Error(`HTTP ${status} ${text.slice(0, 200)}`);
   }
+
   const json = (await res.json()) as {
     choices?: {
       message?: { content?: string; reasoning_content?: string };
@@ -89,60 +130,85 @@ async function chatCompletion(
   return { content: content || reasoning, reasoning };
 }
 
-/** 宽松地从模型输出里抠出第一个 JSON 对象（容忍 ```json 包裹、前后缀文本） */
-export function extractJson(text: string): Record<string, unknown> | null {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fenced ? fenced[1] : text;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start === -1 || end <= start) return null;
+/** 测试模型连通性（设置页使用） */
+export async function testConnection(
+  override?: Partial<Settings>,
+): Promise<{ ok: boolean; message: string; latencyMs?: number }> {
+  const s = { ...(await getSettings()), ...(override ?? {}) };
+  if (!s.apiBase || !s.apiKey || !s.model) {
+    return { ok: false, message: '请先填写 API 地址、API Key 和文本模型名' };
+  }
+  const started = Date.now();
   try {
-    const parsed = JSON.parse(candidate.slice(start, end + 1));
-    return typeof parsed === 'object' && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+    const out = await chatCompletion(
+      s,
+      [
+        { role: 'system', content: '你是连接测试助手，只简短回复 OK。' },
+        { role: 'user', content: '请回复 OK' },
+      ],
+      s.model,
+    );
+    const latencyMs = Date.now() - started;
+    if (!out.content.trim()) {
+      return { ok: false, message: '接口返回成功但内容为空，请检查模型名' };
+    }
+    return {
+      ok: true,
+      latencyMs,
+      message: `连接成功（${latencyMs} ms，模型：${s.model}）`,
+    };
+  } catch (err) {
+    return { ok: false, message: `连接失败：${(err as Error).message}` };
   }
 }
 
-/** 单题求解主流程：抓图 → 调模型 → 本地校验 → 校验失败带反馈重试 → 低置信度留空 */
+/** 单题求解主流程：抓图 → 调模型 → 本地校验 → 校验失败带反馈重试 → 低置信度独立复核 */
 export async function solveQuestion(question: Question): Promise<SolveResult> {
   const s = await getSettings();
   if (!s.enabled) return { answer: null, reason: '插件已暂停' };
   if (!s.apiBase || !s.apiKey || !s.model)
     return { answer: null, reason: '未配置 API（地址/Key/模型），请到设置页填写' };
 
-  // 图片题：必须配视觉模型，否则留空不猜（设计文档 §5.6 第四道关）
-  // ★ 题干图与**选项图**都要送 —— 数学公式常常长在选项里（例如"则 P( )=? A/B/C/D 各带一张公式图"），
-  //   只送题干图等于让模型对着"（图片选项）"占位文字瞎猜。
+  // 图片题：必须配视觉模型且关键图片必须加载成功，否则宁空不错（设计文档 §5.6 第四道关）
+  // ★ 题干图与**选项图**都要送 —— 数学公式常常长在选项里。
   const images: LabeledImage[] = [];
-  const hasAnyImage =
-    question.imgUrls.length > 0 || question.options.some((o) => o.imgUrls.length > 0);
+  const allPlan = [
+    ...question.imgUrls.map((url) => ({ tag: '题干图片', url })),
+    ...question.options.flatMap((o) =>
+      o.imgUrls.map((url) => ({ tag: `选项${o.key}的图片`, url })),
+    ),
+  ];
+  const hasAnyImage = allPlan.length > 0;
   if (hasAnyImage) {
     if (!s.visionModel)
       return { answer: null, reason: '题目含图片但未配置视觉模型，已留空' };
-    const plan = [
-      ...question.imgUrls.map((url) => ({ tag: '题干图片', url })),
-      ...question.options.flatMap((o) =>
-        o.imgUrls.map((url) => ({ tag: `选项${o.key}的图片`, url })),
-      ),
-    ].slice(0, MAX_IMAGES_PER_QUESTION);
-    const fetched = await fetchImagesAsDataUrls(plan.map((p) => p.url));
+    if (allPlan.length > MAX_IMAGES_PER_QUESTION) {
+      return {
+        answer: null,
+        reason: `题目附图共 ${allPlan.length} 张超过上限 ${MAX_IMAGES_PER_QUESTION}，为避免缺图误答已留空`,
+      };
+    }
+    const fetched = await fetchImagesAsDataUrls(allPlan.map((p) => p.url));
     const byUrl = new Map(fetched.map((f) => [f.url, f.dataUrl]));
-    // 按 plan 的顺序还原，且丢弃抓取失败的图
-    for (const p of plan) {
+    for (const p of allPlan) {
       const dataUrl = byUrl.get(p.url);
       if (dataUrl) images.push({ tag: p.tag, dataUrl });
+    }
+    // 防护：抓图失败绝不静默降级为纯文本模型瞎猜
+    if (images.length < allPlan.length) {
+      return {
+        answer: null,
+        reason: `题目图片加载失败（仅成功 ${images.length}/${allPlan.length} 张），宁空不错已留空`,
+      };
     }
   }
 
   const messages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt() },
-    buildUserMessage(question, images),
+    buildUserMessage(buildUserPrompt(question), images),
   ];
 
-  const visionModel = images.length > 0 ? s.visionModel : s.model;
+  const targetModel = images.length > 0 ? s.visionModel : s.model;
   let lastReason = '未知错误';
 
   for (let attempt = 0; attempt <= s.validateRetries; attempt++) {
@@ -150,7 +216,7 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
     try {
       // ★ 走退避重试：瞬时错误（429/5xx/超时）不再"一次定生死"
       const out = await requestWithRetry(
-        () => chatCompletion(s, messages, visionModel),
+        () => chatCompletion(s, messages, targetModel),
         s.retries,
       );
       text = out.content;
@@ -175,7 +241,7 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
       if (!s.reviewLowConfidence) {
         return { answer: null, reason: `置信度过低(${conf.toFixed(2)})，宁空不错` };
       }
-      return await reviewLowConfidenceAnswer(s, question, answer, images, visionModel);
+      return await reviewLowConfidenceAnswer(s, question, answer, images, targetModel);
     }
 
     lastReason = v.reason!;
@@ -186,9 +252,8 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
   return { answer: null, reason: `校验未通过: ${lastReason}` };
 }
 
-/** 构造题目消息（有图时用多模态格式，并附"第N张图是什么"的说明） */
-function buildUserMessage(question: Question, images: LabeledImage[]): ChatMessage {
-  const userText = buildUserPrompt(question);
+/** 构造用户消息（有图时用多模态格式，并附"第N张图是什么"的说明） */
+function buildUserMessage(userText: string, images: LabeledImage[]): ChatMessage {
   if (images.length === 0) return { role: 'user', content: userText };
   const legend = images.map((img, i) => `第${i + 1}张图 = ${img.tag}`).join('；');
   return {
@@ -202,11 +267,7 @@ function buildUserMessage(question: Question, images: LabeledImage[]): ChatMessa
 
 /**
  * 低置信度题目的独立复核。
- *
- * 决策表（宁空不错的前提下尽量救回）：
- *  - 复核认为原答案正确 且 复核置信度达标 → 采纳原答案（标注"已复核确认"）
- *  - 复核认为原答案有误 且 给出不同答案 且 置信度达标 → 采纳复核答案（标注"已更正"）
- *  - 其余（复核也没把握 / 输出无法解析 / 校验不过） → 留空
+ * ★ 题目信息与复核要求合并进**单条 user 消息**，避免连续两条 user 消息被 DeepSeek Reasoner 等模型报 400。
  */
 async function reviewLowConfidenceAnswer(
   s: Settings,
@@ -216,10 +277,10 @@ async function reviewLowConfidenceAnswer(
   model: string,
 ): Promise<SolveResult> {
   const originalConf = candidate.confidence ?? 0;
+  const combinedPrompt = `${buildUserPrompt(question)}\n\n${buildReviewPrompt(question, candidate)}`;
   const messages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt() },
-    buildUserMessage(question, images),
-    { role: 'user', content: buildReviewPrompt(question, candidate) },
+    buildUserMessage(combinedPrompt, images),
   ];
 
   let out: { content: string };
@@ -243,8 +304,6 @@ async function reviewLowConfidenceAnswer(
   const rconf = reviewed.confidence ?? 0;
   const same = isSameAnswer(candidate, reviewed, question.type);
 
-  // ★ 判决逻辑抽成纯函数（含"复核输出格式非法但明确认可原答案"的挽救分支），
-  //   见 shared/ai/reviewDecision.ts 与 tests/review-decision.spec.ts
   const decision = decideReviewOutcome({
     candidateValid: validateAnswer(question, candidate).ok,
     reviewValid,

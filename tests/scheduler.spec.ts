@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { Scheduler, Semaphore, withRetry, isRetryableError } from '../scheduler/index';
+import { Scheduler, Semaphore, RateLimiter, withRetry, isRetryableError } from '../scheduler/index';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -103,5 +103,39 @@ describe('Semaphore', () => {
     const rel2 = await p;
     expect(secondResolved).toBe(true);
     rel2();
+  });
+});
+
+describe('Scheduler stop() 即时取消限流与退避等待', () => {
+  it('stop() 立即打断限流窗口等待，无需苦等 60 秒', async () => {
+    const tasks = Array.from({ length: 3 }, (_, i) => ({
+      id: `r${i}`,
+      priority: 0,
+      run: async () => i,
+    }));
+    const s = new Scheduler<number>({
+      concurrency: 1,
+      minGapMs: 0,
+      maxGapMs: 0,
+      maxPerMinute: 1,
+      retries: 0,
+    });
+    const started = Date.now();
+    const p = s.run(tasks);
+    setTimeout(() => s.stop(), 40);
+    const results = await p;
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(500);
+    expect([...results.values()].some((r) => r.status === 'skipped')).toBe(true);
+  });
+
+  it('RateLimiter.acquire 收到 AbortSignal 立即中断', async () => {
+    const rl = new RateLimiter(1, 60_000);
+    await rl.acquire();
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    const started = Date.now();
+    await expect(rl.acquire(ac.signal)).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(300);
   });
 });

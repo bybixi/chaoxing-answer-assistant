@@ -1,6 +1,5 @@
 /**
- * 新版考试页（exam-ans / reVersionTestStartNew）的实测驱动与解析。
- * 结构依据 2026-10-13 真实页面快照（tests/fixtures/homework-page.html）。
+ * 新版考试页（exam-ans / reVersionTestStartNew）与新版结构化作业页的解析器。
  */
 
 import type {
@@ -10,8 +9,6 @@ import type {
   QuestionType,
 } from '../../../shared/types/question';
 import { SELECTORS } from './selectors';
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface ExamQuestionRef {
   qid: string;
@@ -53,31 +50,14 @@ export function parseCurrentExamQuestionFromDom(): {
 
 /**
  * 是否为新版「结构化」答题页 —— 用于**选择解析器与回填器**。
- *
- * ★ 为什么不能只看 URL（2026-10-16 真机探针确认）：
- *   作业页 `mooc2/work/dowork` 用的是**与考试页完全相同**的 DOM 约定 ——
- *   `.questionLi[data]` 容器、`.mark_name` 题干、`.answerBg` + `addChoice` 选项、
- *   `#answer<qid>` 校验域。早期实现按 URL 判定（只认 `exam-ans`），
- *   于是作业页被判成"旧版" → 走 `.TiMu` 选择器 → 而 `.TiMu` 在那页上
- *   是**整个答题区的外层包裹**（只有一个）→ 整卷被当成 1 道题；
- *   又因该容器内原生 input 为 0 → 选项全丢 → 题型 unknown →
- *   「特殊题型暂不支持」→ 表现为"有反应但全部失败"。
- *
- * ⚠️ 这里**只判断 DOM 约定**，不判断"逐题还是整卷" —— 后者由
- *   `detectPageShape()`（看答题卡 `li[data-asq]`）负责。
- *   逐题考试页同样属于本结构，不能因为"有答题卡"就判否。
+ * 只判断 DOM 约定，不判断"逐题还是整卷"。
  */
 export function isExamStylePage(): boolean {
   return document.querySelectorAll('.questionLi[data] .mark_name').length > 0;
 }
 
 /**
- * 枚举页面上所有可能的题目容器。
- *
- * ★ 必须被 `parseAllExamQuestions` 与 `detectPageShape` **共用同一口径**：
- *   早期两处各写一套（形态判定只数 `.questionLi[data]`，解析还兜底 `.questionLi`），
- *   导致整卷预览页"形态判定 total=0、而解析其实找得到题" →
- *   被误判进逐题模式，报"答题卡里没有找到题目"。
+ * 枚举页面上所有可能的题目容器（parseAllExamQuestions 与 detectPageShape 共用同一口径）。
  */
 function collectQuestionContainers(): HTMLElement[] {
   const set = new Set<HTMLElement>();
@@ -96,8 +76,6 @@ function collectQuestionContainers(): HTMLElement[] {
   );
 
   // ★ 剔除「包裹型容器」：内部还含其它候选容器的元素只是外层包装，不是单题。
-  //   作业页实测：`div.fanyaMarking.TiMu` 包着 8 个 `.questionLi`，
-  //   若不剔除，题数会从 8 虚增到 9。
   return valid.filter((el) => !valid.some((other) => other !== el && el.contains(other)));
 }
 
@@ -112,9 +90,9 @@ export function parseAllExamQuestions(): ParsedQuestion[] {
       el,
     );
     if (!parsed) return;
-    if (seenQid.has(parsed.data.id)) return; // 去掉重复容器（如 .questionLi 与 .TiMu 同时命中）
+    if (seenQid.has(parsed.data.id)) return;
     seenQid.add(parsed.data.id);
-    parsed.data.index = out.length + 1; // 重新编号，避免出现空洞
+    parsed.data.index = out.length + 1;
     out.push(parsed);
   });
   return out;
@@ -133,15 +111,9 @@ export function countDeclaredQuestions(): number {
 }
 
 /**
- * 页面形态判定 + 诊断信息（诊断会显示在浮球上，便于远程定位问题）。
- *
- * 判定顺序很重要 —— 逐题模式是我们的主路径，必须优先保住：
- *  1. 有答题卡 li[data-asq] → 逐题模式（考试答题页的签名结构）
- *  2. 题目容器 > 1 → 整卷铺开（整卷预览页）
- *  3. 只有 1 个容器且无答题卡 → 退化为"就地作答这一题"（整卷路径 N=1）
+ * 页面形态判定 + 诊断信息。
  */
 export function detectPageShape(): { mode: 'paged' | 'whole'; total: number; diag: string } {
-  // 与 parseAllExamQuestions 共用容器口径，避免"判定说 0 题、解析却能找到题"
   const containers = collectQuestionContainers().length;
   const cardItems = document.querySelectorAll('li[data-asq]').length;
   const hasNextBtn = !!document.querySelector(
@@ -167,18 +139,29 @@ const TYPE_MAP: Record<string, QuestionType> = {
 };
 
 /**
- * 题型判定（三重来源，逐级兜底）——整卷预览页没有 data 属性、也就查不到
- * #typeName<qid> 隐藏域，所以绝不能只依赖它。
- *  1. 题干上的题型徽标，如「(单选题, 16.0 分)」  ← 两种页面都有，最可靠
+ * 题型判定（三重来源，逐级兜底）：
+ *  1. 题干上的题型徽标 / 分组标题
  *  2. 隐藏域 #typeName<qid>
- *  3. 结构推断（checkbox / 文本框 / 富文本 / 两个对错选项）
+ *  3. 结构推断（注意只在选项区检查"对/错"，绝不扫描题干文本）
  */
-function resolveType(el: HTMLElement, qid: string, badgeText: string): QuestionType {
+function resolveType(
+  el: HTMLElement,
+  qid: string,
+  badgeText: string,
+  optEls: HTMLElement[],
+): QuestionType {
   const fromBadge = matchTypeText(badgeText);
   if (fromBadge) return fromBadge;
 
-  const hidden = (el.querySelector(`#typeName${qid}`) as HTMLInputElement | null)?.value ?? '';
-  if (TYPE_MAP[hidden]) return TYPE_MAP[hidden];
+  if (qid) {
+    const escaped = `typeName${CSS.escape(qid)}`;
+    const hidden =
+      (
+        el.querySelector<HTMLInputElement>(`#${escaped}`) ??
+        (document.getElementById(`typeName${qid}`) as HTMLInputElement | null)
+      )?.value ?? '';
+    if (TYPE_MAP[hidden]) return TYPE_MAP[hidden];
+  }
 
   // 结构推断
   if (el.querySelector('input[type=checkbox]')) return 'multiple';
@@ -187,8 +170,12 @@ function resolveType(el: HTMLElement, qid: string, badgeText: string): QuestionT
   ).filter((i) => !i.id.startsWith('answer') && i.offsetParent !== null);
   if (visibleTextInputs.length > 0) return 'blank';
   if (el.querySelector('textarea') || el.querySelector('iframe[id^="ueditor"]')) return 'short';
-  const optCount = el.querySelectorAll(SELECTORS.examOptionItem).length;
-  if (optCount === 2 && /(对|错|正确|错误)/.test(el.textContent ?? '')) return 'judge';
+
+  const optCount = optEls.length;
+  if (optCount === 2) {
+    const optsText = optEls.map((o) => o.textContent ?? '').join(' ');
+    if (/(对|错|正确|错误|√|×)/.test(optsText)) return 'judge';
+  }
   if (optCount >= 2) return 'single';
   return 'unknown';
 }
@@ -214,11 +201,7 @@ function extractImgs(el: HTMLElement): string[] {
 }
 
 /**
- * 定位某道题的答案隐藏域。
- *
- * ⚠️ 踩过的坑：不能用 `input[id^="answer"]` 直接取第一个 —— 页面里还有
- * `#answeredView`（是否已作答的状态标志，值恒为 0），会被误命中，
- * 导致校验读到 0 而误判"未选上"。所以必须要求 id 形如 answer<数字/字母>。
+ * 定位某道题的答案隐藏域（排除 #answeredView 状态标志）。
  */
 export function isAnswerFieldId(id: string): boolean {
   return /^answer[0-9A-Za-z_]*\d/.test(id);
@@ -227,9 +210,9 @@ export function isAnswerFieldId(id: string): boolean {
 function findAnswerInput(el: HTMLElement, qid: string): HTMLInputElement | null {
   if (qid) {
     const exact =
-      el.querySelector<HTMLInputElement>(`input[id="answer${qid}"]`) ??
+      el.querySelector<HTMLInputElement>(`input[id="${CSS.escape(`answer${qid}`)}"]`) ??
       (document.getElementById(`answer${qid}`) as HTMLInputElement | null);
-    if (exact) return exact;
+    if (exact && isAnswerFieldId(exact.id)) return exact;
   }
   return (
     [...el.querySelectorAll<HTMLInputElement>('input')].find((i) =>
@@ -238,24 +221,33 @@ function findAnswerInput(el: HTMLElement, qid: string): HTMLInputElement | null 
   );
 }
 
+/** 从选项节点抽取纯选项文本（若无 .answer_p，移除选项字母徽标后再读文本，避免把纯图选项的 "A" 当成文字） */
+function extractOptionText(optEl: HTMLElement): string {
+  const pText = (optEl.querySelector(SELECTORS.examOptionText)?.textContent ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (pText) return pText;
+
+  const clone = optEl.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('.num_option, .num_option_dx').forEach((n) => n.remove());
+  return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+}
+
 export function parseCurrentExamQuestion(
   ref: ExamQuestionRef,
   el: HTMLElement,
 ): ParsedQuestion | null {
-  // 题目 ID：容器 data 属性 → 答案隐藏域 id → 合成（整卷预览页可能两者都没有）
   const seedAnswer = findAnswerInput(el, '');
   let qid = el.getAttribute('data') ?? '';
   if (!qid && seedAnswer?.id) qid = seedAnswer.id.replace(/^answer/, '');
   if (!qid) qid = `idx${ref.index}`;
   const answerInput = findAnswerInput(el, qid);
 
-  // 题干：.mark_name 去掉题号前缀；题型徽标要**先读出来**再删
+  // 题干：.mark_name 去掉题号前缀；题型徽标先读出来再删
   let stem = '';
   let badgeTextRef = '';
   const stemEl = el.querySelector(SELECTORS.examStem);
   if (stemEl) {
-    // 题目标识**只**从题型徽标 / 分组标题里读，绝不用整段题干 ——
-    // 否则题干里出现"判断""单选"这类词就会误判题型
     let badgeText = stemEl.querySelector(SELECTORS.examStemTypeBadge)?.textContent ?? '';
     if (!badgeText) {
       const tit =
@@ -274,19 +266,17 @@ export function parseCurrentExamQuestion(
       .trim();
   }
 
-  // 整卷铺开时题干可能只是一个 div，兜底取容器文本前 300 字
   if (!stem) {
     stem = (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
   }
 
-  const type = resolveType(el, qid, badgeTextRef);
-
-  // 选项：div.answerBg，key 在 span[data]，文本在 .answer_p
-  // 整卷预览页可能是另一套类名 → 退一步用「绑定了 addChoice 的元素」作为选项
+  // 先提取选项节点，便于 resolveType 仅检查选项区而不是整个题干
   let optEls = Array.from(el.querySelectorAll<HTMLElement>(SELECTORS.examOptionItem));
   if (optEls.length === 0) {
     optEls = Array.from(el.querySelectorAll<HTMLElement>('[onclick*="addChoice"]'));
   }
+
+  const type = resolveType(el, qid, badgeTextRef, optEls);
 
   const optionInputs: ParsedQuestion['optionInputs'] = [];
   const options: QuestionOption[] = [];
@@ -296,18 +286,17 @@ export function parseCurrentExamQuestion(
     let pageKey = (keySpan.getAttribute('data') ?? '').trim();
     if (!pageKey && /^[A-Za-z]$/.test(keyText)) pageKey = keyText.toUpperCase();
     if (!pageKey && /^(对|错|正确|错误|√|×)$/.test(keyText)) pageKey = keyText;
-    if (!pageKey) pageKey = String.fromCharCode(65 + i); // 最后的兜底：按顺序给字母
+    if (!pageKey) pageKey = String.fromCharCode(65 + i);
 
-    let text = (optEl.querySelector(SELECTORS.examOptionText)?.textContent ?? '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!text) text = (optEl.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const text = extractOptionText(optEl);
 
-    // 判断题：我们协议里统一用「对/错」，映射页面可能的 A/B/对/错
+    // 判断题协议键映射：优先按文本语义判定，仅当文本无法区分时回退 pageKey（避免 A.错 被错标为 对）
     let key = pageKey;
     if (type === 'judge') {
-      if (/^(对|正确|√)/.test(text) || /^A$/i.test(pageKey) || pageKey === '正确') key = '对';
-      else if (/^(错|错误|×)/.test(text) || /^B$/i.test(pageKey)) key = '错';
+      if (/^(对|正确|√)/.test(text)) key = '对';
+      else if (/^(错|错误|×)/.test(text)) key = '错';
+      else if (/^(对|正确|√|A)$/i.test(pageKey)) key = '对';
+      else if (/^(错|错误|×|B)$/i.test(pageKey)) key = '错';
     }
 
     optionInputs.push({ key, pageKey, input: keySpan, label: optEl });

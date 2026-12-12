@@ -28,7 +28,7 @@ export default defineConfig({
   manifest: {
     name: '智答',
     description: '学习通作业/考试自动答题助手（个人学习辅助工具）',
-    version: '1.0.15',
+    version: '1.1.0',
     ...(fixedKey ? { key: fixedKey } : {}),
     minimum_chrome_version: '116',
     // 只保留真正用到的权限（storage）
@@ -38,6 +38,8 @@ export default defineConfig({
     // 若将来必须用 CDP 真实输入，把它加进下面的 permissions 数组（会多一条权限提示）。
     permissions: ['storage'],
     host_permissions: [...CHAOXING, ...AI_HOSTS],
+    // 支持用户配置自定义 OpenAI 兼容接口（保存时按需动态申请该域名权限）
+    optional_host_permissions: ['https://*/*', 'http://*/*'],
     // ★ 内容脚本往页面 DOM 里插 <img src="chrome-extension://..."> 时，
     //   该资源必须声明为 web_accessible_resources，否则页面无权加载 → 显示"破图"
     web_accessible_resources: [

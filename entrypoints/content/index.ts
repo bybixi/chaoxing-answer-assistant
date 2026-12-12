@@ -3,16 +3,19 @@ import { detectRole } from './role';
 import { startEngine } from './engine';
 import { startExamEngine } from './examEngine';
 import { startShell } from './ui/floatBall';
-import { createRouter } from '../../shared/messaging';
+import { runWholePage, stopWholePage } from './wholePage';
+import { solveCurrentQuestion } from './single';
+import { isStudyPage, startChapterNavigator } from './chapterNav';
+import { isVideoFrame, startVideoHelper } from './video';
+import { createRouter, onMessage, sendToBackground } from '../../shared/messaging';
 import { isExamPage, isExamStylePage } from './parse/exam';
 
 /**
  * 内容脚本入口：学习通是「顶层壳 + 多个跨域 iframe」结构，
- * 这里会在每个 frame 里各实例化一次，先做角色识别（设计文档 §5.1）。
- *
- * 两条驱动路径：
- *  - 新版考试页（exam-ans，逐题渲染）→ examEngine（两遍法）
- *  - 旧版作业页（dowork，整卷）     → engine（原整卷流程）
+ * 这里会在每个 frame 里各实例化一次，按页面角色启动对应能力：
+ *  - 课程学习顶层页（studentstudy）→ 章节导航 + 浮球指令中心
+ *  - 视频播放器 iframe（ananas/modules/video）→ HTML5 视频连播助手
+ *  - 考试页 / 作业页 / 嵌套答题 iframe → 自动答题引擎
  */
 export default defineContentScript({
   matches: [
@@ -20,32 +23,56 @@ export default defineContentScript({
     'https://*.chaoxing.com.cn/*',
     'https://*.chaoxing.cn/*',
   ],
-  allFrames: true, // ★ 必开，否则注入不进作业 iframe
+  allFrames: true, // ★ 必开，否则注入不进作业与视频 iframe
   runAt: 'document_idle',
 
   main() {
-    // 顶层同步注册唯一监听器（work frame 收指令、shell frame 收状态）
+    // 顶层同步注册唯一监听器
     browser.runtime.onMessage.addListener(createRouter());
 
     const isTop = window.top === window;
 
-    // ★ 结构化答题页 = 考试页 + 作业页（mooc2/work/dowork）+ 整卷预览页
-    //   三者共用同一套 DOM 约定，必须走同一套解析/回填。
-    //   早期只按 URL 判定（isExamPage），作业页因此落进旧版引擎 ——
-    //   而旧引擎的 .TiMu 选择器会把整卷当成 1 道题（2026-10-16 实测确认）。
+    // 1. 课程学习页顶层壳：章节跳转控制 + 浮球指令中心
+    if (isTop && isStudyPage()) {
+      startChapterNavigator();
+      startShell();
+      return;
+    }
+
+    // 2. 视频播放器 iframe（或直接打开的视频页）
+    if (isVideoFrame()) {
+      startVideoHelper();
+      if (isTop) startShell();
+      return;
+    }
+
+    // 3. 结构化答题页 = 考试页 + 作业页（mooc2/work/dowork）+ 整卷预览页
     if (isExamPage() || isExamStylePage()) {
       if (isTop) {
-        // 逐题考试页需要 SW 编排"逐题跳转"，所以仍启动 examEngine；
-        // 作业页/预览页是整卷铺开，由浮球驱动的「就地作答」处理，不需要它。
         if (isExamPage()) startExamEngine();
         startShell();
+      } else {
+        onMessage('CMD_START', async () => {
+          void runWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_STOP', async () => {
+          stopWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_RETRY', async () => {
+          void runWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_SINGLE', async () => solveCurrentQuestion());
+        void sendToBackground('WORK_HELLO', { mode: 'structured-whole' }).catch(() => {});
       }
       return;
     }
 
+    // 4. 旧版作业页或普通顶层页
     const role = detectRole();
     if (role === 'work' || role === 'both') startEngine();
     if (role === 'shell' || role === 'both') startShell();
-    // role === 'none'：非顶层的普通 iframe，静默退出，不注入任何 UI
   },
 });
