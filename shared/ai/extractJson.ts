@@ -1,6 +1,6 @@
 const ANSWER_KEYS = [
   'selections',
-  'selected',
+  'selected', 'selection', 'option',
   'answer',
   'choice',
   'blanks',

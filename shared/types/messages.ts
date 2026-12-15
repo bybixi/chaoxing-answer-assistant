@@ -22,7 +22,7 @@ export interface VideoState {
 }
 
 export type VideoCmd =
-  | { action: 'start'; rate?: number; muted?: boolean }
+  | { action: 'start'; rate?: number; muted?: boolean; mixed?: boolean }
   | { action: 'stop' }
   | { action: 'setRate'; rate: number }
   | { action: 'setMute'; muted: boolean };
@@ -102,6 +102,8 @@ export interface MessageMap {
 
   /* ── 整卷/嵌套 iframe 作业页（由 SW 转发给 work frame） ── */
   ANSWER_ONE: Req<{ question: Question }, SolveResult>;
+  CHAPTER: Req<{ action: 'probe' | 'solve' | 'submit' | 'result' | 'retry' | 'cancel'; frame?: number; title?: string; round: number; token: string },
+    { frame?: number; title?: string; status: 'complete' | 'wait' | 'ready' | 'retry' | 'end'; message: string }>;
   CMD_START: Req<void, { ok: true }>;
   CMD_STOP: Req<void, { ok: true }>;
   CMD_RETRY: Req<void, { ok: true }>;

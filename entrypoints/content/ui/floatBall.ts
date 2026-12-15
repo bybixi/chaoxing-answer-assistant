@@ -6,6 +6,7 @@ import { formatTime } from '../../../shared/videoUtils';
 import { solveCurrentQuestion } from '../single';
 import { runWholePage, stopWholePage } from '../wholePage';
 import { detectPageShape, isExamPage, isExamStylePage } from '../parse/exam';
+import { bindChapter } from '../chapterQuiz';
 import { findNextChapterTarget, isStudyPage } from '../chapterDom';
 
 /**
@@ -648,6 +649,10 @@ export function startShell(): void {
       </div>
 
       <div class="msg" id="zd-v-msg">打开课程视频页后点击「开始连播」</div>
+      <div id="zd-chapter-row" hidden>
+        <div class="row"><button type="button" id="zd-chapter">连播视频 + 自动章节测验</button></div>
+        <div class="diag on" id="zd-mixed-note">仅当前课程 · 未满分且允许重做时再试一次</div>
+      </div>
       <div class="v-warn" id="zd-v-warn"></div>
 
       <div class="row">
@@ -861,14 +866,15 @@ export function startShell(): void {
 
     const phaseEl = shadow.querySelector('#zd-phase');
     if (phaseEl) {
-      phaseEl.textContent = PHASE_LABEL[s.phase];
+      const incomplete = s.phase === 'done' && s.empty + s.failed > 0;
+      phaseEl.textContent = incomplete ? (s.done ? '部分已填' : '未填入') : PHASE_LABEL[s.phase];
       const cls =
         s.phase === 'collect' || s.phase === 'solve' || s.phase === 'fill'
           ? 'running'
           : s.phase === 'done' || s.phase === 'error' || s.phase === 'stopped'
             ? s.phase
             : '';
-      phaseEl.className = `phase-badge ${cls}`.trim();
+      phaseEl.className = `phase-badge ${incomplete ? 'error' : cls}`.trim();
     }
 
     // 进度百分比：优先按已回填数，collect/solve 阶段同步按 cursor 推进（不再在求解阶段显示 0/N）
@@ -989,6 +995,7 @@ export function startShell(): void {
   };
 
   // ────────────────────────── 事件接线 ──────────────────────────
+  if (isStudyPage()) bindChapter(shadow, () => quizBusy);
   shadow.querySelector('#zd-start')!.addEventListener('click', () => {
     const shape = detectPageShape();
     const diagBox = shadow.querySelector('#zd-diag') as HTMLElement;

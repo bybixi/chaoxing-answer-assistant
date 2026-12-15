@@ -1,3 +1,4 @@
+import { withRenderedImages } from './parse/images';
 import { sendToBackground } from '../../shared/messaging';
 import { Scheduler } from '../../scheduler';
 import { TYPE_PRIORITY } from '../../shared/constants';
@@ -31,19 +32,19 @@ export function isWholePageRunning(): boolean {
   return running;
 }
 
-export async function runWholePage(): Promise<void> {
+export async function runWholePage(rethink = false): Promise<RunState | undefined> {
   if (running) return; // 连点保护
   running = true;
   cancelled = false;
   try {
-    await runWholePageInner();
+    return await runWholePageInner(rethink);
   } finally {
     running = false;
     activeScheduler = null;
   }
 }
 
-async function runWholePageInner(): Promise<void> {
+async function runWholePageInner(rethink: boolean): Promise<RunState | undefined> {
   const s = await getSettings();
   if (!s.enabled) {
     await broadcast({
@@ -148,7 +149,7 @@ async function runWholePageInner(): Promise<void> {
     id: p.data.id,
     priority: TYPE_PRIORITY[p.data.type],
     // 纯求解消息 ANSWER_ONE：不污染 SW 状态机与广播
-    run: () => sendToBackground('ANSWER_ONE', { question: p.data }),
+    run: () => { const q = withRenderedImages(p.data,p.element); return sendToBackground('ANSWER_ONE', { question: rethink ? { ...q, stem: q.stem + '\n上轮整卷未满分，不代表本题错误。请独立重解，从定义出发逐项验证，检查反例、限定词和公式，按本轮选项顺序作答。' } : q }); },
   }));
 
   await scheduler.run(tasks, {
@@ -195,6 +196,7 @@ async function runWholePageInner(): Promise<void> {
       : `就地作答完成：已填 ${state.done}，留空 ${state.empty}，失败 ${state.failed}` +
         (declared > list.length ? `（仅覆盖 ${list.length}/${declared} 题）` : ''),
   });
+  return state;
 }
 
 /** 经 SW 转发给顶层 frame 的浮球（与逐题模式共用同一套界面） */

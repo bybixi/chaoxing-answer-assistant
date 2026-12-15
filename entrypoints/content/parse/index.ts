@@ -1,3 +1,4 @@
+import { extractImages } from './images';
 import type { ParsedQuestion, Question, QuestionOption, QuestionType } from '../../../shared/types/question';
 import { SELECTORS, TYPE_PREFIX } from './selectors';
 
@@ -49,16 +50,7 @@ function cleanText(s: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function extractImages(el: HTMLElement): string[] {
-  const urls: string[] = [];
-  el.querySelectorAll('img').forEach((img) => {
-    const src = img.getAttribute('src') ?? img.getAttribute('data-original') ?? '';
-    if (src.startsWith('http') || src.startsWith('//') || src.startsWith('data:image')) {
-      urls.push(src.startsWith('//') ? `https:${src}` : src);
-    }
-  });
-  return [...new Set(urls)];
-}
+
 
 /** 从选项文本前缀里抠出选项字母（A. / A、 / A： 等） */
 function parseOptionKey(text: string): { key: string; text: string } | null {

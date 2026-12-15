@@ -1,5 +1,8 @@
 # ── 依赖与构建产物 ──
 node_modules/
+backups/
+/smoke.html
+/smoke-quiz.html
 .output/
 .wxt/
 *.zip
@@ -18,6 +21,9 @@ tests/fixtures/
 
 # ── 临时/调试脚本（按白名单保留 tools 下的正式工具）──
 tools/*
+!tools/update-chrome.ps1
+!tools/run-smoke.mjs
+!tools/image-smoke.mjs
 !tools/make-icon.py
 !tools/preview-icon.py
 !tools/gen-ext-key.mjs

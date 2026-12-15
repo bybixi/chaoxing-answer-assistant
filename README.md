@@ -4,9 +4,9 @@
 >
 > [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-📦 **直接下载安装包**（无需构建）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-v1.1.1-chrome.zip` → 解压后在 `chrome://extensions` 里「加载已解压的扩展程序」。
+📦 **直接下载安装包**（无需构建）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-v1.1.4-chrome.zip` → 解压后在 `chrome://extensions` 里「加载已解压的扩展程序」。
 
-📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v1.1.1**）。
+📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v1.1.4**）。
 
 - 安装前请务必打开浏览器的**开发者模式**，否则可能**无法加载**该扩展程序。
 
@@ -66,7 +66,7 @@
 
 ### 方式 A：直接下载发布包（推荐）
 
-去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-v1.1.1-chrome.zip`，解压到任意固定文件夹，然后跳到下面「2. 加载」。
+去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-v1.1.4-chrome.zip`，解压到任意固定文件夹，然后跳到下面「2. 加载」。
 
 > ⚠️ 发布包**不含固定公钥**，扩展 ID 由加载目录决定 → **更换文件夹会丢失已保存的配置**。需要固定 ID 见 FAQ；换机/重装可用设置页的导出/导入配置。
 
@@ -141,6 +141,16 @@ npm run build                # 之后构建出的扩展 ID 就固定了
 ```
 
 ### 视频助手
+
+选择「连播视频 + 自动章节测验」会开启本次联动。确认后，助手可在全部回填成功时提交章节测验。若未满分且平台允许，最多重做一次，可能消耗次数或覆盖成绩。成绩不明时停止。仅在课程允许的情况下使用。
+
+切换标签页后若视频暂停，连播模式会在短时间内尝试恢复。浏览器冻结标签页或禁止后台播放时可能需要手动继续。
+
+#### Windows 本地更新（可选）
+
+在新版本源码目录安装依赖后执行 `npm run update:chrome`，依次测试、构建、备份并原位更新。要求 PowerShell 7、Chrome 默认配置中唯一的 `UnpackedExtensions/zhi-da-*` 安装目录及已有配置。版本未提升、权限变化或安装目录不匹配时停止。其他安装方式请按上文手动更新。
+
+备份保存在项目的 `backups/` 下，配置快照需原 Windows 账户解密。请勿分享备份。扩展在启动或收到消息时检查本地版本，空闲时尝试重新加载。首次升级请在扩展管理页重新加载，再刷新课程页。此命令不会自动下载 GitHub 版本。
 
 **Q：点击「开始连播」后浏览器没有自动播放？**
 浏览器默认禁止未交互页面的有声自动播放。请确保开启「静音 ✓」（默认开启），或在页面上手动点一下视频后再点击「开始连播」。

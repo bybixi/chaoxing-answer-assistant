@@ -1,3 +1,4 @@
+import { extractImages } from './images';
 /**
  * 新版考试页（exam-ans / reVersionTestStartNew）与新版结构化作业页的解析器。
  */
@@ -53,7 +54,7 @@ export function parseCurrentExamQuestionFromDom(): {
  * 只判断 DOM 约定，不判断"逐题还是整卷"。
  */
 export function isExamStylePage(): boolean {
-  return document.querySelectorAll('.questionLi[data] .mark_name').length > 0;
+  return !!document.querySelector('.questionLi .mark_name, .TiMu .Zy_TItle ~ .stem_answer [onclick*="addChoice"], .singleQuesId .TiMu .Zy_ulTop li .num_option[data]');
 }
 
 /**
@@ -189,16 +190,7 @@ export function matchTypeText(text: string): QuestionType | null {
   return null;
 }
 
-function extractImgs(el: HTMLElement): string[] {
-  const urls: string[] = [];
-  el.querySelectorAll('img').forEach((img) => {
-    const src = img.getAttribute('src') ?? img.getAttribute('data-original') ?? '';
-    if (src.startsWith('http') || src.startsWith('//') || src.startsWith('data:image')) {
-      urls.push(src.startsWith('//') ? `https:${src}` : src);
-    }
-  });
-  return [...new Set(urls)];
-}
+
 
 /**
  * 定位某道题的答案隐藏域（排除 #answeredView 状态标志）。
@@ -238,7 +230,12 @@ export function parseCurrentExamQuestion(
   el: HTMLElement,
 ): ParsedQuestion | null {
   const seedAnswer = findAnswerInput(el, '');
-  let qid = el.getAttribute('data') ?? '';
+  // Chapter TiMu.data is the question type (all single choices share "0").
+  const chapter = el.matches('.TiMu') && el.closest('.singleQuesId');
+  let qid = chapter
+    ? (el.querySelector<HTMLInputElement>('input[id^="answer"]:not([id^="answertype"])')?.id.match(/^answer(\d+)$/)?.[1]
+      ?? chapter.id.match(/^question(\d+)$/)?.[1] ?? '')
+    : el.getAttribute('data') ?? '';
   if (!qid && seedAnswer?.id) qid = seedAnswer.id.replace(/^answer/, '');
   if (!qid) qid = `idx${ref.index}`;
   const answerInput = findAnswerInput(el, qid);
@@ -246,7 +243,7 @@ export function parseCurrentExamQuestion(
   // 题干：.mark_name 去掉题号前缀；题型徽标先读出来再删
   let stem = '';
   let badgeTextRef = '';
-  const stemEl = el.querySelector(SELECTORS.examStem);
+  const stemEl = el.querySelector(SELECTORS.examStem + ', .Zy_TItle');
   if (stemEl) {
     let badgeText = stemEl.querySelector(SELECTORS.examStemTypeBadge)?.textContent ?? '';
     if (!badgeText) {
@@ -256,7 +253,7 @@ export function parseCurrentExamQuestion(
         null;
       badgeText = tit?.textContent ?? '';
     }
-    badgeTextRef = badgeText;
+    badgeTextRef = badgeText || stemEl.textContent?.match(/【[^】]+题】/)?.[0] || '';
 
     const clone = stemEl.cloneNode(true) as HTMLElement;
     clone.querySelectorAll(SELECTORS.examStemTypeBadge).forEach((s) => s.remove());
@@ -271,17 +268,22 @@ export function parseCurrentExamQuestion(
   }
 
   // 先提取选项节点，便于 resolveType 仅检查选项区而不是整个题干
-  let optEls = Array.from(el.querySelectorAll<HTMLElement>(SELECTORS.examOptionItem));
+  let optEls = Array.from(el.querySelectorAll<HTMLElement>(chapter ? '.Zy_ulTop > li' : SELECTORS.examOptionItem));
+  if (chapter) optEls = optEls.filter(row => row.querySelector('.num_option[data],.num_option_dx[data]'));
   if (optEls.length === 0) {
     optEls = Array.from(el.querySelectorAll<HTMLElement>('[onclick*="addChoice"]'));
   }
 
+  if (!optEls.length) {
+    optEls = Array.from(el.querySelectorAll<HTMLElement>('.stem_answer li, .stem_answer .answerItem'))
+      .filter(row => row.querySelector('.num_option, .num_option_dx, .answer_p'));
+  }
   const type = resolveType(el, qid, badgeTextRef, optEls);
 
   const optionInputs: ParsedQuestion['optionInputs'] = [];
   const options: QuestionOption[] = [];
   optEls.forEach((optEl, i) => {
-    const keySpan = optEl.querySelector<HTMLElement>(SELECTORS.examOptionKey) ?? optEl;
+    const keySpan = optEl.querySelector<HTMLElement>(SELECTORS.examOptionKey + ', .num_option, .num_option_dx') ?? optEl;
     const keyText = (keySpan.textContent ?? '').trim();
     let pageKey = (keySpan.getAttribute('data') ?? '').trim();
     if (!pageKey && /^[A-Za-z]$/.test(keyText)) pageKey = keyText.toUpperCase();
@@ -300,7 +302,7 @@ export function parseCurrentExamQuestion(
     }
 
     optionInputs.push({ key, pageKey, input: keySpan, label: optEl });
-    options.push({ key, text, imgUrls: extractImgs(optEl) });
+    options.push({ key, text, imgUrls: extractImages(optEl) });
   });
 
   // 填空：可见的文本输入框（排除隐藏的 answer/system 域）
@@ -326,7 +328,7 @@ export function parseCurrentExamQuestion(
     index: ref.index + 1,
     type,
     stem,
-    imgUrls: extractImgs((stemEl as HTMLElement) ?? el),
+    imgUrls: extractImages((stemEl as HTMLElement) ?? el),
     options,
     blankCount: type === 'blank' ? Math.max(1, blankInputs.length) : 0,
   };

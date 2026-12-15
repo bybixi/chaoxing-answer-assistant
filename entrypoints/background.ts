@@ -361,7 +361,14 @@ export default defineBackground(() => {
     return { ok: true };
   });
 
+  const busyTabs = new Set<number>();
+  browser.tabs.onRemoved.addListener(id => busyTabs.delete(id));
   onMessage('ENGINE_STATE', async (state, sender) => {
+    const tab = (sender as {tab?:{id?:number}}).tab?.id;
+    if (tab != null) {
+      if (state.active) busyTabs.add(tab);
+      else busyTabs.delete(tab);
+    }
     // 内容脚本 → 顶层 frame 的转发（整卷/旧版作业页路径用）
     const s = sender as { tab?: { id?: number } };
     if (s.tab?.id != null) {
@@ -529,7 +536,7 @@ export default defineBackground(() => {
         session.rate = cfg.videoRate;
         session.muted = cfg.videoMuted;
       }
-      session.autoNext = cfg.videoAutoNext;
+      session.autoNext = cmd.mixed || cfg.videoAutoNext;
       if (typeof cmd.rate === 'number') session.rate = cmd.rate;
       if (typeof cmd.muted === 'boolean') session.muted = cmd.muted;
       session.active = true;
@@ -545,9 +552,9 @@ export default defineBackground(() => {
           muted: session.muted,
         }).catch(() => {});
       } else if (!started) {
-        session.active = false;
+        session.active = !!cmd.mixed;
         await broadcastVideoState(tabId, {
-          active: false,
+          active: session.active,
           hasVideo: false,
           playing: false,
           paused: true,
@@ -558,7 +565,7 @@ export default defineBackground(() => {
           muted: session.muted,
           completedCount: session.completedCount,
           videoCountOnPage: 0,
-          message: '当前页面未检测到课程视频（请打开含视频的章节）',
+          message: cmd.mixed ? '等待下一任务点加载…' : '当前页面未检测到课程视频（请打开含视频的章节）',
         });
       }
       return { ok: true };
@@ -849,6 +856,15 @@ export default defineBackground(() => {
     }
   };
 
+  onMessage('CHAPTER', async (payload, sender) => {
+    const from = sender as { tab?: {id?: number; url?: string}; frameId?: number };
+    const id = from.tab?.id;
+    const frame = payload.frame ?? (id == null ? undefined : workFrames.get(id)?.frameId);
+    if (id == null || from.frameId !== 0 || !frame || !from.tab?.url?.includes('/studentstudy'))
+      throw Error('请进入章节测验，等待题目加载后再试');
+    return { ...await sendToFrame(id, frame, 'CHAPTER', payload), frame };
+  });
+
   onMessage('CMD_START', async (_p, sender) =>
     forwardToWorkFrame((sender as { tab?: { id?: number } }).tab?.id, 'CMD_START'),
   );
@@ -864,6 +880,27 @@ export default defineBackground(() => {
 
   // ★ 顶层同步注册唯一监听器；异步响应必须 return true
   browser.runtime.onMessage.addListener(createRouter());
+  // Unpacked installs retain their ID and storage across runtime.reload().
+  let checkedAt = 0;
+  const busy = () => run.active || busyTabs.size > 0 || [...videoSessions.values()].some(s=>s.active);
+  async function checkLocalUpdate() {
+    if (Date.now()-checkedAt < 15000 || busy()) return;
+    checkedAt = Date.now();
+    try {
+      await restorePromise;
+      const current = browser.runtime.getManifest();
+      const res = await fetch(new URL('manifest.json',browser.runtime.getURL('/options.html')),{cache:'no-store'});
+      const next = await res.json();
+      if (next.name !== current.name || !/^\d+(\.\d+){2}$/.test(next.version) ||
+          current.version.localeCompare(next.version,'en',{numeric:true}) >= 0 || busy()) return;
+      const saved = await browser.storage.local.get(['settings','theme']);
+      await browser.storage.local.set({beforeLocalUpdate:{version:current.version,...saved}});
+      if (!busy()) browser.runtime.reload();
+    } catch { /* retry on the next extension event */ }
+  }
+  browser.runtime.onMessage.addListener(() => { void checkLocalUpdate(); });
+  browser.runtime.onStartup.addListener(() => { void checkLocalUpdate(); });
+  void checkLocalUpdate();
 
   // 工具栏图标：没有 popup，点一下直接打开设置页
   browser.action?.onClicked?.addListener(() => {

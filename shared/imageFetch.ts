@@ -34,27 +34,24 @@ export function sniffImageType(bytes: Uint8Array): string | null {
   return null;
 }
 
-export async function fetchImageAsDataUrl(url: string): Promise<string | null> {
+export async function fetchImageAsDataUrl(url: string, report: (why:string)=>void = ()=>{}): Promise<string | null> {
   try {
     if (url.startsWith('data:image/')) return url;
+    if (!/^https?:/i.test(url)) { report('图片地址不可访问'); return null; }
     const res = await fetch(url, {
+      headers: { Accept: 'image/webp,image/png,image/jpeg,image/*;q=0.8' },
       credentials: 'include',
       signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
     });
-    if (!res.ok) return null;
+    if (!res.ok) { report('HTTP ' + res.status); return null; }
     const blob = await res.blob();
-    if (blob.size === 0 || blob.size > MAX_IMAGE_BYTES) return null;
+    if (blob.size === 0 || blob.size > MAX_IMAGE_BYTES) { report(blob.size ? '超过 4 MB' : '响应为空'); return null; }
     const buf = await blob.arrayBuffer();
     const bytes = new Uint8Array(buf);
 
     const sniffed = sniffImageType(bytes);
-    const mime =
-      blob.type && blob.type.startsWith('image/') && blob.type !== 'image/*'
-        ? blob.type
-        : sniffed;
-
-    // 防护：遇到防盗链/登录跳转返回的 text/html 页面绝不能伪装成 image/jpeg 送给视觉模型
-    if (!mime) return null;
+    const mime = sniffed;
+    if (!mime) { report(blob.type.includes('html') ? '返回登录页或错误页' : '图片格式无法识别'); return null; }
 
     // btoa 只接受 latin1 字符串，分块拼接避免栈溢出
     let bin = '';
@@ -63,16 +60,18 @@ export async function fetchImageAsDataUrl(url: string): Promise<string | null> {
       bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
     }
     return `data:${mime};base64,${btoa(bin)}`;
-  } catch {
+  } catch (err) {
+    report((err as Error).name === "TimeoutError" ? "下载超时" : "网络或域名权限受限");
     return null;
   }
 }
 
 export async function fetchImagesAsDataUrls(
   urls: string[],
+  report: (why:string)=>void = ()=>{},
 ): Promise<{ url: string; dataUrl: string }[]> {
   const results = await Promise.all(
-    urls.map(async (url) => ({ url, dataUrl: await fetchImageAsDataUrl(url) })),
+    [...new Set(urls)].map(async (url) => ({ url, dataUrl: await fetchImageAsDataUrl(url,why=>report((URL.canParse(url) ? new URL(url).hostname : '') + ' ' + why)) })),
   );
   return results.filter((r): r is { url: string; dataUrl: string } => r.dataUrl !== null);
 }

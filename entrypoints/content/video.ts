@@ -41,6 +41,28 @@ export function startVideoHelper(): void {
   let endedSent = false;
   let boundVideo: HTMLVideoElement | null = null;
   let lastPushAt = 0;
+  let pending: number | undefined;
+  let attempts = 0;
+  let lastHidden = -Infinity;
+  let lastInteraction = -Infinity;
+  const cancelResume = () => {
+    window.clearTimeout(pending);
+    pending = undefined;
+  };
+  const interaction = (e: Event) => {
+    if (e.isTrusted) {
+      lastInteraction = Date.now();
+      cancelResume();
+    }
+  };
+  document.addEventListener('pointerdown', interaction, true);
+  document.addEventListener('keydown', interaction, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      lastHidden = Date.now();
+      attempts = 0;
+    }
+  }, true);
 
   const buildState = (v: HTMLVideoElement | null, extra?: Partial<VideoState>): VideoState => {
     const duration = v && Number.isFinite(v.duration) ? v.duration : 0;
@@ -83,7 +105,8 @@ export function startVideoHelper(): void {
     try {
       await v.play();
       pushState({ message: `正在播放（${v.playbackRate}×）`, warning: undefined });
-    } catch {
+    } catch (error) {
+      if (!active || v !== boundVideo || (error as Error).name === 'AbortError') return;
       // 某些页面需要点击 Video.js 大播放按钮或先静音再触发 play()
       v.muted = true;
       targetMuted = true;
@@ -115,6 +138,7 @@ export function startVideoHelper(): void {
     });
 
     v.addEventListener('play', () => {
+      cancelResume();
       if (active) {
         v.playbackRate = clampVideoRate(targetRate);
         v.muted = targetMuted;
@@ -123,9 +147,31 @@ export function startVideoHelper(): void {
     });
 
     v.addEventListener('pause', () => {
-      if (!v.ended) {
-        pushState({ message: active ? '视频已暂停' : '已暂停' });
-      }
+      if (v.ended || !v.paused) return;
+      pushState({ message: active ? '视频已暂停' : '已暂停' });
+      if (!active || Date.now() - lastInteraction < 600 || pending !== undefined) return;
+      // A site may pause on blur just before visibilitychange. Recheck after both events.
+      const pausedAt = Date.now();
+      pending = window.setTimeout(async () => {
+        pending = undefined;
+        if (!active || !v.isConnected || v !== boundVideo || !v.paused || v.ended ||
+            v.error || v.seeking || endedSent || (!document.hidden && lastHidden < pausedAt) ||
+            pausedAt - lastHidden > 5000 || lastHidden - pausedAt > 500) return;
+        if (detectVerificationGate(document)) {
+          active = false;
+          pushState({warning:'需要人工验证，已暂停'});
+          return;
+        }
+        if (attempts++ >= 2) {
+          pushState({message:'后台播放反复暂停，请回到页面检查播放器'});
+          return;
+        }
+        try {
+          await v.play();
+        } catch {
+          if (active) pushState({ message:'浏览器未允许后台播放，请回到页面继续' });
+        }
+      }, 350);
     });
 
     v.addEventListener('ratechange', () => {
@@ -194,6 +240,8 @@ export function startVideoHelper(): void {
 
     switch (cmd.action) {
       case 'start': {
+        cancelResume();
+        attempts = 0;
         active = true;
         if (typeof cmd.rate === 'number') targetRate = clampVideoRate(cmd.rate);
         if (typeof cmd.muted === 'boolean') targetMuted = cmd.muted;
@@ -205,6 +253,7 @@ export function startVideoHelper(): void {
         return { ok: true };
       }
       case 'stop': {
+        cancelResume();
         active = false;
         v?.pause();
         pushState({ message: '视频连播已停止' });

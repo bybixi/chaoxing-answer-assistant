@@ -90,7 +90,7 @@ export function isSameAnswer(a: Answer, b: Answer, type: Question['type']): bool
 }
 
 function cleanChoiceToken(raw: string): string {
-  const t = raw.trim();
+  const t = raw.trim().normalize('NFKC');
   // 去掉模型偶尔顺手带出的 "A." / "A、" / "A)" 后缀
   const letter = t.match(/^([A-Za-z])\s*[.、．:：)]?$/);
   if (letter) return letter[1].toUpperCase();
@@ -118,7 +118,7 @@ export function normalizeAnswer(
     raw.selections ??
     raw.selected ??
     raw.choice ??
-    (q.type === 'single' || q.type === 'multiple' || q.type === 'judge' ? raw.answer : undefined);
+    (q.type === 'single' || q.type === 'multiple' || q.type === 'judge' ? raw.answer ?? raw.answers ?? raw.selection ?? raw.option : undefined);
 
   if (typeof selRaw === 'string' && selRaw.trim()) {
     answer.selections = [cleanChoiceToken(selRaw)];

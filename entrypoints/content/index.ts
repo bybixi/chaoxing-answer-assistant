@@ -1,4 +1,5 @@
 import { defineContentScript, browser } from '#imports';
+import { registerChapter } from './chapterQuiz';
 import { detectRole } from './role';
 import { startEngine } from './engine';
 import { startExamEngine } from './examEngine';
@@ -31,6 +32,7 @@ export default defineContentScript({
     browser.runtime.onMessage.addListener(createRouter());
 
     const isTop = window.top === window;
+    if (!isTop) registerChapter();
 
     // 1. 课程学习页顶层壳：章节跳转控制 + 浮球指令中心
     if (isTop && isStudyPage()) {

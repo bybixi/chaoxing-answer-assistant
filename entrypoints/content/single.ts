@@ -1,3 +1,4 @@
+import { withRenderedImages } from './parse/images';
 import { sendToBackground } from '../../shared/messaging';
 import type { ParsedQuestion, SolveResult } from '../../shared/types/question';
 import { isExamStylePage, parseAllExamQuestions, parseCurrentExamQuestionFromDom } from './parse/exam';
@@ -25,7 +26,7 @@ export async function solveCurrentQuestion(): Promise<{ ok: boolean; message: st
   if (exam) {
     // 整卷铺开的页面上，「当前题」= 视口中心那道，而不是 document 里第一道
     const containers = document.querySelectorAll('.questionLi[data]').length;
-    if (containers > 1) {
+    if (containers > 1 || document.querySelector('.singleQuesId .TiMu')) {
       const all = parseAllExamQuestions();
       parsed = pickViewportQuestion(all);
     } else {
@@ -44,7 +45,7 @@ export async function solveCurrentQuestion(): Promise<{ ok: boolean; message: st
   // 交给 SW 求解（图片抓取、思考模式、低置信度复核都在那边）
   let res: SolveResult;
   try {
-    res = await sendToBackground('SINGLE_SOLVE', { question: parsed.data });
+    res = await sendToBackground('SINGLE_SOLVE', { question: withRenderedImages(parsed.data,parsed.element) });
   } catch (err) {
     return { ok: false, message: `求解失败：${(err as Error).message}` };
   }

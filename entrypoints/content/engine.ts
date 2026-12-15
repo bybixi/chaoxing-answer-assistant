@@ -1,3 +1,4 @@
+import { withRenderedImages } from './parse/images';
 import { sendToBackground, onMessage } from '../../shared/messaging';
 import { getSettings } from '../../shared/storage';
 import { Scheduler, type TaskInput } from '../../scheduler';
@@ -92,7 +93,7 @@ export function startEngine(): void {
     const tasks: TaskInput<SolveResult>[] = questions.map((q) => ({
       id: q.id,
       priority: TYPE_PRIORITY[q.type],
-      run: () => sendToBackground('ANSWER_ONE', { question: q }),
+      run: () => sendToBackground('ANSWER_ONE', { question: local.has(q.id) ? withRenderedImages(q,local.get(q.id)!.element) : q }),
     }));
 
     await scheduler.run(tasks, {

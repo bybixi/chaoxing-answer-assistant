@@ -188,7 +188,8 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
         reason: `题目附图共 ${allPlan.length} 张超过上限 ${MAX_IMAGES_PER_QUESTION}，为避免缺图误答已留空`,
       };
     }
-    const fetched = await fetchImagesAsDataUrls(allPlan.map((p) => p.url));
+    const failures: string[] = [];
+    const fetched = await fetchImagesAsDataUrls(allPlan.map((p) => p.url), why=>failures.push(why));
     const byUrl = new Map(fetched.map((f) => [f.url, f.dataUrl]));
     for (const p of allPlan) {
       const dataUrl = byUrl.get(p.url);
@@ -198,14 +199,22 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
     if (images.length < allPlan.length) {
       return {
         answer: null,
-        reason: `题目图片加载失败（仅成功 ${images.length}/${allPlan.length} 张），宁空不错已留空`,
+        reason: `题目图片加载失败（仅成功 ${images.length}/${allPlan.length} 张）${failures[0] ?? ''}，已留空`,
       };
     }
   }
 
+  const keys = question.options.map(o => o.key);
+  if (['single','multiple'].includes(question.type) &&
+      (keys.length < 2 || new Set(keys).size !== keys.length)) {
+    return { answer: null, reason: '页面选项缺失或重复，请检查题目结构' };
+  }
+  const choiceHint = question.type === 'single'
+    ? '\n本题单选。只在 ' + keys.join('/') + ' 中选一项，selections 必须为仅含一个选项标识的数组。'
+    : '';
   const messages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt() },
-    buildUserMessage(buildUserPrompt(question), images),
+    buildUserMessage(buildUserPrompt(question) + choiceHint, images),
   ];
 
   const targetModel = images.length > 0 ? s.visionModel : s.model;
@@ -244,7 +253,7 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
       return await reviewLowConfidenceAnswer(s, question, answer, images, targetModel);
     }
 
-    lastReason = v.reason!;
+    lastReason = v.reason! + choiceHint;
     messages.push({ role: 'assistant', content: text });
     messages.push({ role: 'user', content: buildRetryPrompt(lastReason) });
   }
