@@ -3,10 +3,10 @@ import { humanClick, tick } from './nativeEvents';
 import type { FillResult } from './radio';
 import { isAnswerFieldId } from '../parse/exam';
 
-/** 是否处于"已选中"态：页面自己的 addChoice 会给选中项加 check_answer 类 */
+/** 是否处于"已选中"态：页面自己的 addChoice 会给选中项加 check_answer / check_answer_dx 类 */
 function isMarked(el: HTMLElement): boolean {
-  if (el.classList.contains('check_answer')) return true;
-  return !!el.querySelector('.check_answer');
+  if (el.classList.contains('check_answer') || el.classList.contains('check_answer_dx')) return true;
+  return !!el.querySelector('.check_answer, .check_answer_dx');
 }
 
 /**

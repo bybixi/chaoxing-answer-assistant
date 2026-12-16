@@ -1,3 +1,7 @@
+import {createDiagnostics} from '../shared/diagnostics';
+import {createCourseFlowStore, flowKey} from '../shared/courseFlowStore';
+import {createPowerKeeper, createTabSleepGuard, type PowerApi, type TabsDiscardApi} from '../shared/keepAwake';
+import { VideoSession, type VideoSnapshot } from '../shared/videoSession';
 import { browser, storage } from '#imports';
 import { defineBackground } from '#imports';
 import { createRouter, onMessage, sendToFrame } from '../shared/messaging';
@@ -7,8 +11,6 @@ import { TYPE_PRIORITY } from '../shared/constants';
 import { getSettings } from '../shared/storage';
 import type {
   RunState,
-  VideoCmd,
-  VideoState,
   WorkCmd,
   WorkMode,
 } from '../shared/types/messages';
@@ -28,6 +30,8 @@ import type { Question, SolveResult } from '../shared/types/question';
 
 /** 需要跨 SW 重启存活的最小状态（Map/Set 不能直接存，序列化成数组） */
 interface PersistedRun {
+  runId: string;
+  lastCollected: number;
   state: RunState;
   tabId: number | null;
   order: string[];
@@ -46,52 +50,138 @@ export default defineBackground(() => {
     fallback: null,
   });
 
+  const diagnostics = createDiagnostics(browser.storage.local);
+  const flow = createCourseFlowStore(browser.storage.session);
+  const log = (event:string, detail='') => { void diagnostics.append(event,detail).catch(()=>{}); };
+  onMessage('DIAGNOSTICS',async(action,sender)=>{
+    if ((sender as {url?:string}).url?.split(/[?#]/)[0] !== browser.runtime.getURL('/options.html'))
+      throw Error('只能在扩展设置页访问运行日志');
+    if (action==='clear') await diagnostics.clear();
+    return {entries:await diagnostics.list()};
+  });
+
   // tabId → { frameId, mode }（内容脚本每次加载都 WORK_HELLO 报到）
-  const workFrames = new Map<number, { frameId: number; mode: WorkMode }>();
-
-  interface TabVideoSession {
-    initialized: boolean;
-    active: boolean;
-    rate: number;
-    muted: boolean;
-    autoNext: boolean;
-    completedCount: number;
-    activeFrameId: number | null;
-    frames: Map<number, { finished: boolean; hasVideo: boolean }>;
-    lastState: VideoState | null;
+  type WorkFrame = {frameId: number; mode: WorkMode; hasQuestions?: boolean; previous?: number[]};
+  const workFrames = new Map<number, WorkFrame>();
+  const frameKey = (id: number) => 'work-frame-' + id;
+  async function workFrame(id: number) {
+    if (workFrames.has(id)) return workFrames.get(id);
+    const key = frameKey(id);
+    const saved = await browser.storage.session.get(key).catch(() => ({} as Record<string, unknown>));
+    return workFrames.get(id) ?? saved[key] as WorkFrame | undefined;
   }
-  const videoSessions = new Map<number, TabVideoSession>();
 
-  const getVideoSession = (tabId: number): TabVideoSession => {
-    let s = videoSessions.get(tabId);
-    if (!s) {
-      s = {
-        initialized: false,
-        active: false,
-        rate: 1.5,
-        muted: true,
-        autoNext: true,
-        completedCount: 0,
-        activeFrameId: null,
-        frames: new Map(),
-        lastState: null,
-      };
-      videoSessions.set(tabId, s);
+  const videoSessions = new Map<number,VideoSession>();
+  const mixedTabs = new Set<number>();
+  const loading = new Map<number,{course:string; promise:Promise<VideoSession>}>();
+  const pendingStarts = new Map<number,symbol>();
+  const videoKey = (tabId:number) => 'video-session-'+tabId;
+  const WATCHDOG_ALARM = 'zhida-watchdog';
+
+  const tabGuard = createTabSleepGuard(browser.tabs as unknown as TabsDiscardApi);
+  const activeCourseTabs = () => {
+    const ids = new Set<number>(mixedTabs);
+    for (const [id, session] of videoSessions) {
+      if (session.active) ids.add(id);
     }
-    return s;
+    return ids;
+  };
+  let alarmArmed = false;
+  const syncWatchdogAlarm = (active: boolean) => {
+    const alarms = (browser as unknown as {
+      alarms?: {
+        create?: (name: string, info: { periodInMinutes: number }) => void;
+        clear?: (name: string) => Promise<boolean> | void;
+      };
+    }).alarms;
+    if (!alarms) return;
+    if (active && !alarmArmed) {
+      alarmArmed = true;
+      try {
+        alarms.create?.(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+      } catch {
+        alarmArmed = false;
+      }
+    } else if (!active && alarmArmed) {
+      alarmArmed = false;
+      try {
+        void Promise.resolve(alarms.clear?.(WATCHDOG_ALARM)).catch(() => {});
+      } catch {
+        /* 忽略 */
+      }
+    }
   };
 
-  const broadcastVideoState = async (tabId: number, state: VideoState) => {
-    const session = getVideoSession(tabId);
-    session.lastState = state;
-    await browser.tabs
-      .sendMessage(tabId, { __zhida: true, type: 'VIDEO_STATE', payload: state }, { frameId: 0 })
-      .catch(() => {});
-  };
+  const powerKeeper = createPowerKeeper(
+    (browser as unknown as { power?: PowerApi }).power,
+    async () => {
+      const ids = activeCourseTabs();
+      void tabGuard.sync(ids);
+      syncWatchdogAlarm(ids.size > 0);
+      if (ids.size === 0) return false;
+      const cfg = await getSettings();
+      return Boolean(cfg.enabled && cfg.videoKeepAwake !== false);
+    },
+    (holding) => log('屏幕保活', holding ? '已开启防息屏' : '已释放防息屏'),
+  );
+
+  // Edge 效率模式 / 睡眠标签页会节流页面定时器，由浏览器原生 alarms 每 30 秒唤醒巡检。
+  (browser as unknown as {
+    alarms?: { onAlarm?: { addListener: (fn: (alarm: { name: string }) => void) => void } };
+  }).alarms?.onAlarm?.addListener((alarm) => {
+    if (alarm.name !== WATCHDOG_ALARM) return;
+    void (async () => {
+      const all = await browser.storage.session.get(null).catch(() => ({} as Record<string, unknown>));
+      const tabIds = new Set<number>(activeCourseTabs());
+      for (const [key, value] of Object.entries(all ?? {})) {
+        const match = key.match(/^video-session-(\d+)$/);
+        if (match && (value as VideoSnapshot | undefined)?.active) {
+          tabIds.add(Number(match[1]));
+        }
+      }
+      if (!tabIds.size) {
+        await powerKeeper.sync();
+        return;
+      }
+      for (const tabId of tabIds) {
+        let session = videoSessions.get(tabId);
+        if (!session) {
+          const tab = await browser.tabs?.get?.(tabId).catch(() => null);
+          if (!tab?.url) {
+            mixedTabs.delete(tabId);
+            tabGuard.forget(tabId);
+            void browser.storage.session.remove([videoKey(tabId), frameKey(tabId), flowKey(tabId)]).catch(() => {});
+            continue;
+          }
+          try {
+            session = (await videoFor({ tab, frameId: 0 })).session;
+          } catch {
+            continue;
+          }
+        }
+        if (session.active) await session.watchdog().catch(() => {});
+      }
+      await powerKeeper.sync();
+    })();
+  });
+
+  browser.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && changes.settings) void powerKeeper.sync();
+  });
 
   browser.tabs?.onRemoved?.addListener((tabId) => {
     workFrames.delete(tabId);
+    mixedTabs.delete(tabId);
+    tabGuard.forget(tabId);
+    videoSessions.get(tabId)?.dispose();
     videoSessions.delete(tabId);
+    loading.delete(tabId);
+    pendingStarts.delete(tabId);
+    void powerKeeper.sync();
+    void browser.storage.session.remove([videoKey(tabId),frameKey(tabId),flowKey(tabId)]);
+    void restorePromise.then(() => {
+      if (run.active && run.tabId === tabId) return stopRun('运行页面已关闭');
+    });
   });
 
   // ────────────────── 运行状态（SW 内存，导航免疫） ──────────────────
@@ -117,8 +207,11 @@ export default defineBackground(() => {
     tabId: null,
   };
 
-  /** 最近报到的 tab（用于非运行期的广播） */
-  let activeTabId: number | null = null;
+  let lastCollected = 0;
+  let runId = '';
+  type Source = {tab?:{id?:number;url?:string};frameId?:number};
+  const ownsRun = (sender: unknown, token: string) => run.active && token === runId &&
+    (sender as Source).tab?.id === run.tabId && !(sender as Source).frameId;
 
   const addNote = (note: string) => {
     run.notes = [note, ...(run.notes ?? [])].slice(0, 6);
@@ -127,11 +220,8 @@ export default defineBackground(() => {
   const answers = new Map<string, SolveResult>();
   const filledQids = new Set<string>();
   let scheduler: Scheduler<SolveResult> | null = null;
-  let solving = false;
-
-  /** 广播目标：运行期只认 run.tabId，否则用最近报到的 tab */
-  const targetTabId = (): number | null => (run.active ? run.tabId : activeTabId);
-
+  let solving: string | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   const snapshot = (): RunState => ({
     active: run.active,
     phase: run.phase,
@@ -148,9 +238,10 @@ export default defineBackground(() => {
   const persistRun = async () => {
     try {
       await runItem.setValue({
+        runId, lastCollected,
         state: snapshot(),
         tabId: run.tabId,
-        order: run.order,
+        order: [...run.order],
         navCount: run.navCount,
         fillCount: run.fillCount,
         filledQids: [...filledQids],
@@ -162,10 +253,11 @@ export default defineBackground(() => {
     }
   };
 
-  const broadcast = async (explicitTabId?: number | null) => {
-    await persistRun(); // 每次状态变化顺带持久化
-    const tabId = explicitTabId !== undefined ? explicitTabId : targetTabId();
-    if (tabId == null) return;
+  const broadcast = async () => {
+    const token = runId;
+    const tabId = run.tabId;
+    await persistRun();
+    if (tabId == null || token !== runId) return;
     await browser.tabs
       .sendMessage(
         tabId,
@@ -179,10 +271,11 @@ export default defineBackground(() => {
   const sendWork = async (cmd: WorkCmd) => {
     const tabId = run.tabId;
     if (tabId == null) return;
-    await sendToFrame(tabId, 0, 'WORK_STEP', cmd).catch(() => { /* 导航中，等 HELLO */ });
+    await sendToFrame(tabId, 0, 'WORK_STEP', { ...cmd, runId }).catch(() => { /* 导航中，等 HELLO */ });
   };
 
-  const startRun = async (tabId: number | null) => {
+  const startRun = async (tabId: number) => {
+    const token = runId = crypto.randomUUID();
     questions.clear();
     answers.clear();
     filledQids.clear();
@@ -200,25 +293,25 @@ export default defineBackground(() => {
     run.notes = [];
     run.message = '开始遍历整卷…';
     await broadcast();
-    await sendWork({ cmd: 'PARSE', cursor: 0 });
+    if (run.active && token === runId) await sendWork({ cmd: 'PARSE', cursor: 0 });
   };
 
-  const stopRun = async () => {
-    const stopTabId = run.tabId ?? activeTabId;
+  const stopRun = async (message = '已停止', phase: 'stopped' | 'error' = 'stopped') => {
     run.active = false;
-    run.phase = 'stopped';
-    run.message = '已停止';
+    run.phase = phase;
+    run.message = message;
+    clearInterval(heartbeat);
+    solving = undefined;
     scheduler?.stop();
     scheduler = null;
-    run.tabId = null;
-    await broadcast(stopTabId);
+    await broadcast();
   };
 
   /** 全部采集完成后：并发求解 → 进入回填阶段（支持 SW 重启后幂等续算 + 20s 心跳保活） */
   const solveAll = async () => {
     if (solving || !run.active) return;
-    solving = true;
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const token = solving = runId;
+    const current = () => run.active && runId === token;
     try {
       run.phase = 'solve';
       const allList = run.order.map((qid) => questions.get(qid)!).filter(Boolean);
@@ -227,6 +320,7 @@ export default defineBackground(() => {
       run.message = `并发求解中（${answers.size}/${allList.length}）…`;
       await broadcast();
 
+      if (!current()) return;
       if (pending.length > 0) {
         const startedAt = Date.now();
         // ★ MV3 SW 空闲 30 秒会被回收（挂起中的 fetch 不算活跃事件）：
@@ -242,6 +336,7 @@ export default defineBackground(() => {
         }, 20_000);
 
         const s = await getSettings();
+        if (!current()) return;
         // ★ retries 设 0：solveQuestion 内部已经通过 requestWithRetry 按 s.retries 做过退避重试，避免双重重试叠加
         scheduler = new Scheduler<SolveResult>({
           concurrency: s.concurrency,
@@ -259,6 +354,7 @@ export default defineBackground(() => {
 
         await scheduler.run(realTasks, {
           onTaskDone: async (id, result) => {
+            if (!current()) return;
             answers.set(id, result);
             const q = questions.get(id);
             if (!result.answer) {
@@ -273,6 +369,7 @@ export default defineBackground(() => {
             }
           },
           onTaskFailed: async (id, error) => {
+            if (!current()) return;
             answers.set(id, { answer: null, reason: error });
             const q = questions.get(id);
             addNote(`第${q?.index ?? '?'}题求解失败：${error}`);
@@ -284,23 +381,29 @@ export default defineBackground(() => {
             }
           },
         });
+        if (!current()) return;
         scheduler = null;
       }
 
       if (!run.active) return; // 期间被 stop
       filledQids.clear();
       run.phase = 'fill';
-      run.cursor = 0;
+      // 从采集结束时所在的实际题目开始回填。
+      run.cursor = lastCollected;
       run.fillCount = 0;
       run.done = 0;
       run.empty = 0;
       run.failed = 0;
       run.message = '开始逐题回填…';
       await broadcast();
-      await sendWork({ cmd: 'FILL', cursor: 0 });
+      if (current()) await sendWork({ cmd: 'FILL', cursor: run.cursor });
+    } catch (error) {
+      if (current()) await stopRun('求解中断：' + (error as Error).message, 'error');
     } finally {
-      if (heartbeat !== undefined) clearInterval(heartbeat);
-      solving = false;
+      if (solving === token) {
+        clearInterval(heartbeat);
+        solving = undefined;
+      }
     }
   };
 
@@ -313,7 +416,9 @@ export default defineBackground(() => {
   const restorePromise = (async () => {
     try {
       const saved = await runItem.getValue();
-      if (!saved?.state?.active) return;
+      if (!saved?.state?.active || saved.tabId == null) return;
+      runId = saved.runId || crypto.randomUUID();
+      lastCollected = saved.lastCollected ?? 0;
       questions.clear();
       answers.clear();
       filledQids.clear();
@@ -345,16 +450,31 @@ export default defineBackground(() => {
     const tabId = s.tab?.id ?? null;
     if (tabId != null) {
       const mode: WorkMode = (payload && typeof payload === 'object' && payload.mode) || 'legacy';
+      const hasQuestions = payload && typeof payload === 'object' ? payload.hasQuestions : undefined;
       const frameId = s.frameId ?? 0;
-      const existing = workFrames.get(tabId);
-      // 同 tab 多 frame 时，优先保留真正的答题子 frame，避免被空 frame 覆盖
-      if (!existing || frameId !== 0 || existing.frameId === 0) {
-        workFrames.set(tabId, { frameId, mode });
+      const saved = await workFrame(tabId);
+      const existing = workFrames.get(tabId) ?? saved;
+      // 同 tab 多 frame 时，优先保留真正的答题子 frame，避免被空壳 frame 覆盖
+      if (!existing || frameId !== 0 || existing.frameId === 0 || mode === 'exam-paged') {
+        const keepPrimary =
+          existing &&
+          frameId !== 0 &&
+          existing.frameId !== 0 &&
+          existing.frameId !== frameId &&
+          existing.hasQuestions === true &&
+          hasQuestions === false;
+        const primaryId = keepPrimary ? existing.frameId : frameId;
+        const primaryMode = keepPrimary ? existing.mode : mode;
+        const primaryHasQ = keepPrimary ? existing.hasQuestions : hasQuestions;
+        const extra = keepPrimary ? [frameId, ...(existing.previous ?? [])] : existing && frameId !== 0 ? [existing.frameId, ...(existing.previous ?? [])] : [];
+        const previous = [...new Set(extra)].filter(f => f && f !== primaryId).slice(0, 16);
+        const target: WorkFrame = { frameId: primaryId, mode: primaryMode, hasQuestions: primaryHasQ, previous };
+        workFrames.set(tabId, target);
+        await browser.storage.session.set({[frameKey(tabId)]:target}).catch(() => {});
       }
-      activeTabId = tabId;
     }
     // 跨导航续命：**只认本轮绑定的标签页**，否则另一个学习通标签页会把流程带偏
-    if (run.active && run.tabId != null && tabId === run.tabId) {
+    if (payload && payload.mode === 'exam-paged' && ownsRun(sender,runId)) {
       if (run.phase === 'collect') await sendWork({ cmd: 'PARSE', cursor: run.cursor });
       else if (run.phase === 'fill') await sendWork({ cmd: 'FILL', cursor: run.cursor });
     }
@@ -366,6 +486,11 @@ export default defineBackground(() => {
   onMessage('ENGINE_STATE', async (state, sender) => {
     const tab = (sender as {tab?:{id?:number}}).tab?.id;
     if (tab != null) {
+      if (state.message?.startsWith('视频弹题')) {
+        log('视频弹题',state.message);
+      } else if (!state.active && state.phase!=='idle') {
+        log('答题结束', `${state.phase} · 共 ${state.total}，已填 ${state.done}，留空 ${state.empty}，失败 ${state.failed}`);
+      }
       if (state.active) busyTabs.add(tab);
       else busyTabs.delete(tab);
     }
@@ -382,19 +507,21 @@ export default defineBackground(() => {
   onMessage('RUN_CMD', async (cmd, sender) => {
     await restorePromise;
     const tabId = (sender as { tab?: { id?: number } }).tab?.id ?? null;
+    if (tabId == null || (sender as Source).frameId) throw Error('无法确定当前页面');
     if (cmd === 'stop') {
-      await stopRun();
+      if (ownsRun(sender,runId)) await stopRun();
       return { ok: true };
     }
     // start / retry：运行中直接忽略 —— 防止重置状态腰斩正在跑的流程
+    if (run.active && run.tabId !== tabId) throw Error('另一个标签页正在运行，请先停止该任务');
     if (run.active) return { ok: true };
     await startRun(tabId);
     return { ok: true };
   });
 
-  onMessage('QUERY_STATE', async () => {
+  onMessage('QUERY_STATE', async (_, sender) => {
     await restorePromise;
-    return { state: snapshot() };
+    return { state: (sender as Source).tab?.id === run.tabId ? snapshot() : null };
   });
 
   // 单题模式：只求解并把结果返回给发起方（绝不覆盖 SW 全局 ENGINE_STATE，避免整卷模式闪烁归零）
@@ -413,325 +540,171 @@ export default defineBackground(() => {
 
   /* ── 视频连播与章节推进协调 ── */
 
-  const startNextVideoFrame = async (tabId: number, session: TabVideoSession): Promise<boolean> => {
-    for (const [fid, info] of session.frames.entries()) {
-      if (!info.finished && info.hasVideo) {
-        session.activeFrameId = fid;
-        try {
-          await sendToFrame(tabId, fid, 'VIDEO_CMD', {
-            action: 'start',
-            rate: session.rate,
-            muted: session.muted,
-          });
-          return true;
-        } catch {
-          session.frames.delete(fid);
-        }
+  onMessage('MIXED_FLOW', async (data,sender)=>{
+    const {tab,frameId}=sender as Source;
+    if (tab?.id==null || !tab.url || frameId!==0) throw Error('联动只能从当前课程页启动');
+    const result=await flow(tab.id,tab.url,data);
+    if (data.action==='stop') {
+      mixedTabs.delete(tab.id);
+      const reason=data.reason ?? '';
+      // Only fixed categories are logged. A page error may contain a URL, title or model response.
+      const category=['验证','未提交','未确认','回填','任务点','已处理','重复','切节','课程','手动','测验','停止'].find(key=>reason.includes(key));
+      log('联动停止',category ?? '流程中断');
+    } else if (data.action==='running' || data.action==='quiz') {
+      mixedTabs.add(tab.id);
+    }
+    if (data.action==='quiz') log('联动进入测验');
+    if (result.seen) {
+      if (!(await getSettings()).enabled) return {};
+      mixedTabs.add(tab.id);
+      log('恢复同一课程联动');
+    }
+    void powerKeeper.sync();
+    return result;
+  });
+
+  async function videoFor(sender:unknown) {
+    const {tab,frameId}=sender as Source;
+    const id=tab?.id;
+    if (id==null || frameId==null) throw Error('无法确定视频标签页');
+    const url=tab?.url ? new URL(tab.url) : null;
+    const course=url ? ([...url.searchParams.entries()].find(([k])=>k.toLowerCase()==='courseid')?.[1] ?? '') : '';
+    let session=videoSessions.get(id);
+    if (session && session.course!==course) {
+      session.dispose();
+      videoSessions.delete(id);
+      session=undefined;
+    }
+    if (!session) {
+      let pending=loading.get(id);
+      if (!pending || pending.course !== course) {
+        const key=videoKey(id);
+        const promise: Promise<VideoSession> = Promise.all([getSettings(),browser.storage.session.get(key)]).then(([cfg,raw])=>{
+          if (loading.get(id)?.promise !== promise) throw Error('视频页面已切换');
+          const saved=raw[key] as VideoSnapshot|undefined;
+          if (saved?.active && saved.course===course) log('后台恢复视频会话',`已播 ${saved.completedCount} 节`);
+          let lastEvent='';
+          const restored: VideoSession = new VideoSession(course,{
+            active:cfg.enabled && cfg.videoAutoStart && /\/mycourse\/studentstudy|\/modules\/video/i.test(url?.pathname ?? ''),
+            rate:cfg.videoRate,muted:cfg.videoMuted,
+            autoNext:cfg.videoAutoNext,mixed:false,completedCount:0,
+          },{
+            command:async(fid,cmd)=>{
+              if (cmd.action==='start') log(cmd.resumeInstance?'视频停滞，尝试恢复':'请求开播',`播放器 ${fid}`);
+              try {
+                const reply=await sendToFrame(id,fid,'VIDEO_CMD',cmd);
+              if (cmd.action==='start') log(reply.waitingQuiz?'等待视频弹题':reply.playing?'确认开播':'未确认播放',`播放器 ${fid}`);
+                return reply;
+              } catch(err) {
+                log('播放器通信中断',cmd.action);
+                throw err;
+              }
+            },
+            probe:fid=>sendToFrame(id,fid,'VIDEO_PROBE',undefined),
+            navigate:async()=>{
+              log('请求下一任务');
+              try {
+                const res=await sendToFrame(id,0,'CHAPTER_NEXT',undefined);
+                log(res.ok?'切节已确认':'切节未确认',res.ok?'':res.message);
+                return res;
+              } catch(error) {
+                log('切节回执中断');
+                throw error;
+              }
+            },
+            status:()=>sendToFrame(id,0,'CHAPTER_STATUS',undefined),
+            hasQuiz:async()=>{
+              const target=await workFrame(id);
+              if (!target?.frameId) return false;
+              const candidates=[target.frameId,...(target.previous ?? [])];
+              const replies=await Promise.all(candidates.map(frame=>
+                sendToFrame(id,frame,'CHAPTER',{action:'probe',round:1,token:'peek-'+Date.now()}).catch(()=>null),
+              ));
+              return replies.some(r=>r?.status==='ready');
+            },
+            emit:state=>{
+              const event=state.warning?'等待验证':state.playing?'播放中':state.ended?'结束':state.active?'等待播放':'未启动';
+              if (lastEvent!==event && (state.active || state.ended || state.warning)) {
+                log('视频状态',`${event} · 已播 ${state.completedCount} 节 · ${Math.floor(state.currentTime)} 秒`);
+              }
+              lastEvent=event;
+              void powerKeeper.sync();
+              void sendToFrame(id,0,'VIDEO_STATE',state).catch(()=>{});
+            },
+            save:data=>{ if (videoSessions.get(id)===restored) void browser.storage.session.set({[key]:data}).catch(()=>{}); },
+          },cfg.enabled ? saved : undefined);
+          videoSessions.set(id,restored);
+          return restored;
+        }).finally(()=>{ if (loading.get(id)?.promise === promise) loading.delete(id); });
+        pending={course,promise};
+        loading.set(id,pending);
       }
+      session=await pending.promise;
     }
-    // 兜底：若存在未标记 finished 但尚未探测到 hasVideo 的视频帧
-    for (const [fid, info] of session.frames.entries()) {
-      if (!info.finished) {
-        session.activeFrameId = fid;
-        try {
-          await sendToFrame(tabId, fid, 'VIDEO_CMD', {
-            action: 'start',
-            rate: session.rate,
-            muted: session.muted,
-          });
-          return true;
-        } catch {
-          session.frames.delete(fid);
-        }
+    return {session,frameId};
+  }
+
+  onMessage('VIDEO_HELLO',async (data,sender)=>{
+    const {session,frameId}=await videoFor(sender);
+    await session.hello(frameId,data);
+    return {ok:true};
+  });
+  onMessage('VIDEO_GONE',async ({instance},sender)=>{
+    const {session,frameId}=await videoFor(sender);
+    session.gone(frameId,instance);
+    return {ok:true};
+  });
+  onMessage('VIDEO_STATE',async (state,sender)=>{
+    const {session,frameId}=await videoFor(sender);
+    session.update(frameId,state);
+    return {ok:true};
+  });
+  onMessage('VIDEO_ENDED',async ({instance},sender)=>{
+    const {session,frameId}=await videoFor(sender);
+    log('收到播放结束通知',`播放器 ${frameId}`);
+    await session.ended(frameId,instance);
+    return {ok:true};
+  });
+  onMessage('VIDEO_CMD',async (cmd,sender)=>{
+    const {session}=await videoFor(sender);
+    const id=(sender as Source).tab!.id!;
+    if (cmd.action==='start') {
+      log('开始连播',cmd.mixed?'联动模式':'仅视频');
+      const token=Symbol();
+      pendingStarts.set(id,token);
+      try {
+        const cfg=await getSettings();
+        if (pendingStarts.get(id)!==token || videoSessions.get(id)!==session) return {ok:true};
+        if (!cfg.enabled) throw Error('插件总开关已暂停');
+        await session.command(cmd,cfg.videoAutoNext);
+        void powerKeeper.sync();
+      } finally {
+        if (pendingStarts.get(id)===token) pendingStarts.delete(id);
       }
-    }
-    session.activeFrameId = null;
-    return false;
-  };
-
-  onMessage('VIDEO_HELLO', async (payload, sender) => {
-    const s = sender as { tab?: { id?: number }; frameId?: number };
-    const tabId = s.tab?.id;
-    const frameId = s.frameId;
-    if (tabId == null || frameId == null) return { ok: true };
-
-    const session = getVideoSession(tabId);
-    if (!session.initialized) {
-      const cfg = await getSettings();
-      session.initialized = true;
-      session.rate = cfg.videoRate;
-      session.muted = cfg.videoMuted;
-      session.autoNext = cfg.videoAutoNext;
-      if (cfg.enabled && cfg.videoAutoStart) session.active = true;
-    }
-
-    const finished = Boolean(payload?.alreadyFinished);
-    const hasVideo = Boolean(payload?.hasVideo);
-    session.frames.set(frameId, { finished, hasVideo });
-
-    const shouldActivate =
-      session.active &&
-      !finished &&
-      (session.activeFrameId == null ||
-        session.activeFrameId === frameId ||
-        !session.frames.has(session.activeFrameId));
-
-    if (shouldActivate) {
-      session.activeFrameId = frameId;
-      await sendToFrame(tabId, frameId, 'VIDEO_CMD', {
-        action: 'start',
-        rate: session.rate,
-        muted: session.muted,
-      }).catch(() => {});
-    } else if (session.lastState) {
-      await broadcastVideoState(tabId, {
-        ...session.lastState,
-        videoCountOnPage: session.frames.size,
-      });
     } else {
-      await broadcastVideoState(tabId, {
-        active: session.active,
-        hasVideo: [...session.frames.values()].some((f) => f.hasVideo),
-        playing: false,
-        paused: true,
-        ended: false,
-        currentTime: 0,
-        duration: 0,
-        rate: session.rate,
-        muted: session.muted,
-        completedCount: session.completedCount,
-        videoCountOnPage: session.frames.size,
-        message: finished ? '当前任务点已完成' : '检测到课程视频，点击「开始连播」',
-      });
+      if (cmd.action==='stop') pendingStarts.delete(id);
+      await session.command(cmd);
+      if (cmd.action==='stop') void powerKeeper.sync();
     }
-    return { ok: true };
+    return {ok:true};
+  });
+  onMessage('CHAPTER_NEXT',async (_,sender)=>(await videoFor(sender)).session.next());
+  onMessage('QUERY_VIDEO_STATE',async (_,sender)=>{
+    const {session,frameId}=await videoFor(sender);
+    if (frameId===0 && session.active) await session.watchdog();
+    return {state:session.state,active:session.active};
   });
 
-  onMessage('VIDEO_CMD', async (cmd: VideoCmd, sender) => {
-    const tabId = (sender as { tab?: { id?: number } }).tab?.id;
-    if (tabId == null) return { ok: true };
-    const session = getVideoSession(tabId);
-
-    if (cmd.action === 'start') {
-      const cfg = await getSettings();
-      if (!cfg.enabled) {
-        await broadcastVideoState(tabId, {
-          active: false,
-          hasVideo: session.frames.size > 0,
-          playing: false,
-          paused: true,
-          ended: false,
-          currentTime: session.lastState?.currentTime ?? 0,
-          duration: session.lastState?.duration ?? 0,
-          rate: session.rate,
-          muted: session.muted,
-          completedCount: session.completedCount,
-          videoCountOnPage: session.frames.size,
-          message: '插件总开关已暂停（设置页可开启）',
-        });
-        return { ok: true };
-      }
-      if (!session.initialized) {
-        session.initialized = true;
-        session.rate = cfg.videoRate;
-        session.muted = cfg.videoMuted;
-      }
-      session.autoNext = cmd.mixed || cfg.videoAutoNext;
-      if (typeof cmd.rate === 'number') session.rate = cmd.rate;
-      if (typeof cmd.muted === 'boolean') session.muted = cmd.muted;
-      session.active = true;
-
-      const started = await startNextVideoFrame(tabId, session);
-      if (!started && session.frames.size > 0) {
-        // 本页视频都已完成但用户手动点了开始：重播第一个视频
-        const firstId = [...session.frames.keys()][0];
-        session.activeFrameId = firstId;
-        await sendToFrame(tabId, firstId, 'VIDEO_CMD', {
-          action: 'start',
-          rate: session.rate,
-          muted: session.muted,
-        }).catch(() => {});
-      } else if (!started) {
-        session.active = !!cmd.mixed;
-        await broadcastVideoState(tabId, {
-          active: session.active,
-          hasVideo: false,
-          playing: false,
-          paused: true,
-          ended: false,
-          currentTime: 0,
-          duration: 0,
-          rate: session.rate,
-          muted: session.muted,
-          completedCount: session.completedCount,
-          videoCountOnPage: 0,
-          message: cmd.mixed ? '等待下一任务点加载…' : '当前页面未检测到课程视频（请打开含视频的章节）',
-        });
-      }
-      return { ok: true };
-    }
-
-    if (cmd.action === 'stop') {
-      session.active = false;
-      for (const fid of session.frames.keys()) {
-        await sendToFrame(tabId, fid, 'VIDEO_CMD', { action: 'stop' }).catch(() => {});
-      }
-      if (session.lastState) {
-        await broadcastVideoState(tabId, {
-          ...session.lastState,
-          active: false,
-          playing: false,
-          paused: true,
-          message: '视频连播已停止',
-        });
-      }
-      return { ok: true };
-    }
-
-    if (cmd.action === 'setRate') {
-      session.rate = cmd.rate;
-      for (const fid of session.frames.keys()) {
-        await sendToFrame(tabId, fid, 'VIDEO_CMD', cmd).catch(() => {});
-      }
-      if (session.lastState) {
-        await broadcastVideoState(tabId, { ...session.lastState, rate: cmd.rate });
-      }
-      return { ok: true };
-    }
-
-    if (cmd.action === 'setMute') {
-      session.muted = cmd.muted;
-      for (const fid of session.frames.keys()) {
-        await sendToFrame(tabId, fid, 'VIDEO_CMD', cmd).catch(() => {});
-      }
-      if (session.lastState) {
-        await broadcastVideoState(tabId, { ...session.lastState, muted: cmd.muted });
-      }
-      return { ok: true };
-    }
-
-    return { ok: true };
-  });
-
-  onMessage('VIDEO_STATE', async (state, sender) => {
-    const tabId = (sender as { tab?: { id?: number } }).tab?.id;
-    if (tabId == null) return { ok: true };
-    const session = getVideoSession(tabId);
-    if (state.warning) session.active = false;
-    await broadcastVideoState(tabId, {
-      ...state,
-      active: session.active && !state.warning,
-      completedCount: session.completedCount,
-      videoCountOnPage: Math.max(1, session.frames.size),
-    });
-    return { ok: true };
-  });
-
-  onMessage('VIDEO_ENDED', async (_p, sender) => {
-    const s = sender as { tab?: { id?: number }; frameId?: number };
-    const tabId = s.tab?.id;
-    const frameId = s.frameId;
-    if (tabId == null || frameId == null) return { ok: true };
-
-    const session = getVideoSession(tabId);
-    const prev = session.frames.get(frameId);
-    if (prev) prev.finished = true;
-    session.completedCount += 1;
-    session.activeFrameId = null;
-
-    if (!session.active || !session.autoNext) {
-      session.active = false;
-      if (session.lastState) {
-        await broadcastVideoState(tabId, {
-          ...session.lastState,
-          active: false,
-          playing: false,
-          ended: true,
-          completedCount: session.completedCount,
-          message: '本视频播放完成',
-        });
-      }
-      return { ok: true };
-    }
-
-    // 1. 同页还有下一个未播视频 → 直接续播
-    if (await startNextVideoFrame(tabId, session)) {
-      await broadcastVideoState(tabId, {
-        ...(session.lastState ?? {
-          active: true,
-          hasVideo: true,
-          playing: false,
-          paused: false,
-          ended: false,
-          currentTime: 0,
-          duration: 0,
-          rate: session.rate,
-          muted: session.muted,
-          videoCountOnPage: session.frames.size,
-        }),
-        active: true,
-        completedCount: session.completedCount,
-        message: '已开始播放本节下一个视频…',
-      });
-      return { ok: true };
-    }
-
-    // 2. 本页所有视频已播完 → 自动切下一任务点/章节
-    session.frames.clear();
-    const nav = await sendToFrame(tabId, 0, 'CHAPTER_NEXT', undefined).catch((err: unknown) => ({
-      ok: false,
-      message: `切节失败：${(err as Error).message}`,
-      chapterTitle: undefined,
-    }));
-
-    if (!nav.ok) {
-      session.active = false;
-    }
-
-    await broadcastVideoState(tabId, {
-      active: nav.ok,
-      hasVideo: false,
-      playing: false,
-      paused: true,
-      ended: true,
-      currentTime: 0,
-      duration: 0,
-      rate: session.rate,
-      muted: session.muted,
-      completedCount: session.completedCount,
-      videoCountOnPage: 0,
-      chapterTitle: nav.chapterTitle,
-      message: nav.ok ? `${nav.message}，等待视频加载…` : nav.message,
-      warning: nav.message.includes('验证') ? nav.message : undefined,
-    });
-    return { ok: true };
-  });
-
-  onMessage('CHAPTER_NEXT', async (_p, sender) => {
-    const tabId = (sender as { tab?: { id?: number } }).tab?.id;
-    if (tabId == null) return { ok: false, message: '未知标签页' };
-    const session = getVideoSession(tabId);
-    session.frames.clear();
-    session.activeFrameId = null;
-    try {
-      return await sendToFrame(tabId, 0, 'CHAPTER_NEXT', undefined);
-    } catch (err) {
-      return { ok: false, message: `切节失败：${(err as Error).message}` };
-    }
-  });
-
-  onMessage('QUERY_VIDEO_STATE', async (_p, sender) => {
-    const tabId = (sender as { tab?: { id?: number } }).tab?.id;
-    if (tabId == null) return { state: null };
-    return { state: videoSessions.get(tabId)?.lastState ?? null };
-  });
-
-  onMessage('QUESTION_PARSED', async ({ question, totalInPaper, paperIndex }, sender) => {
+  onMessage('QUESTION_PARSED', async ({ runId: token, question, totalInPaper, paperIndex }, sender) => {
     await restorePromise;
-    if (!run.active || run.phase !== 'collect') return { goto: null };
-    // 非本轮标签页的回包一律忽略（多标签页隔离）
-    if ((sender as { tab?: { id?: number } }).tab?.id !== run.tabId) return { goto: null };
-    run.total = Math.max(run.total, totalInPaper);
+    if (!ownsRun(sender,token) || run.phase !== 'collect') return {goto:null};
+    if (!Number.isInteger(totalInPaper) || !Number.isInteger(paperIndex) ||
+        paperIndex < 0 || paperIndex >= totalInPaper || (run.total && run.total !== totalInPaper)) {
+      await stopRun('答题卡缺失或题量发生变化，请刷新后重试', 'error');
+      return {goto:null};
+    }
+    run.total = totalInPaper;
+    lastCollected = paperIndex;
     run.cursor = paperIndex;
     if (!questions.has(question.id)) {
       questions.set(question.id, question);
@@ -739,7 +712,10 @@ export default defineBackground(() => {
     }
     run.navCount += 1;
     run.message = `遍历整卷（${questions.size}/${run.total}）…`;
+    const next = (paperIndex + 1) % run.total;
+    run.cursor = next;
     await broadcast();
+    if (!ownsRun(sender,token) || run.phase !== 'collect') return {goto:null};
 
     // 采满 → 求解；导航次数超限（解析反复失败）→ 带着已采的强制进入求解
     if (questions.size >= run.total || run.navCount > run.total * 2 + 4) {
@@ -750,14 +726,17 @@ export default defineBackground(() => {
       return { goto: null };
     }
     // 从当前位置向后走，走到卷尾就绕回第 1 题补采（用户可能不从第 1 题开始）
-    const next = paperIndex + 1 < run.total ? paperIndex + 1 : 0;
     return { goto: next };
   });
 
-  onMessage('FILL_REQUEST', async ({ qid, paperIndex }, sender) => {
+  onMessage('FILL_REQUEST', async ({ runId: token, qid, paperIndex }, sender) => {
     await restorePromise;
-    if ((sender as { tab?: { id?: number } }).tab?.id !== run.tabId) {
-      return { answer: null, reason: '非本轮标签页，已忽略', goto: null };
+    if ((sender as Source).tab?.id !== run.tabId) {
+      return { answer:null, reason:'非本轮标签页，已忽略', goto:null };
+    }
+    if (!ownsRun(sender,token) || run.phase !== 'fill' || !qid ||
+        run.order[paperIndex] !== qid || filledQids.has(qid)) {
+      return { answer: null, reason: '题目或运行批次不匹配，已忽略', goto: null };
     }
     const result = answers.get(qid) ?? { answer: null, reason: '无求解结果' };
     run.cursor = paperIndex;
@@ -765,15 +744,17 @@ export default defineBackground(() => {
     return { answer: result.answer, reason: result.reason, goto: null };
   });
 
-  onMessage('FILL_RESULT', async ({ qid, paperIndex, kind, reason }, sender) => {
+  onMessage('FILL_RESULT', async ({ runId: token, qid, paperIndex, kind, reason }, sender) => {
     await restorePromise;
-    if (!run.active || run.phase !== 'fill') return { ok: true, goto: null };
-    if ((sender as { tab?: { id?: number } }).tab?.id !== run.tabId) return { ok: true, goto: null };
-
+    if (!ownsRun(sender,token) || run.phase !== 'fill') return {ok:true,goto:null};
     const curIndex = paperIndex ?? run.cursor;
-    run.cursor = curIndex;
-
-    const dedupKey = qid || `idx_${curIndex}`;
+    const expected = run.order[curIndex];
+    if (!Number.isInteger(curIndex) || curIndex < 0 || curIndex >= run.total ||
+        (expected !== qid && !(kind === 'failed' && qid === `unknown_${curIndex}`))) {
+      await stopRun('答题卡与采集结果不一致，已停止回填', 'error');
+      return {ok:true,goto:null};
+    }
+    const dedupKey = expected ?? qid;
     if (!filledQids.has(dedupKey)) {
       filledQids.add(dedupKey);
       run.fillCount = filledQids.size;
@@ -789,32 +770,30 @@ export default defineBackground(() => {
     }
 
     if (run.fillCount >= run.total) {
-      const doneTabId = run.tabId;
       run.active = false;
       run.phase = 'done';
       run.message = `完成：已填 ${run.done}，留空 ${run.empty}，失败 ${run.failed}`;
-      run.tabId = null; // 本轮结束，解除绑定
-      await broadcast(doneTabId);
+      await broadcast();
       return { ok: true, goto: null };
     }
 
-    await broadcast();
-    const goto = run.total > 0 ? (curIndex + 1) % run.total : null;
-    return { ok: true, goto };
+    for (let step = 1; step < run.total; step++) {
+      const goto = (curIndex + step) % run.total;
+      if (filledQids.has(run.order[goto] ?? `unknown_${goto}`)) continue;
+      run.cursor = goto;
+      await broadcast();
+      return { ok:true, goto:ownsRun(sender,token) && run.phase === 'fill' ? goto : null };
+    }
+    await stopRun('无法定位下一道未填题目，已停止回填', 'error');
+    return {ok:true,goto:null};
   });
 
-  onMessage('NAV_ERROR', async ({ phase, reason }, sender) => {
+  onMessage('NAV_ERROR', async ({ runId: token, phase, reason }, sender) => {
     await restorePromise;
-    if (!run.active) return { ok: true };
-    if ((sender as { tab?: { id?: number } }).tab?.id !== run.tabId) return { ok: true };
-    const errTabId = run.tabId;
+    if (!ownsRun(sender,token) || run.phase !== phase) return {ok:true};
     run.failed += 1;
-    run.active = false;
-    run.phase = 'error';
-    run.message = reason;
     addNote(`${phase === 'collect' ? '采集' : '回填'}切题失败：${reason}`);
-    run.tabId = null;
-    await broadcast(errTabId);
+    await stopRun(reason, 'error');
     return { ok: true };
   });
 
@@ -828,55 +807,104 @@ export default defineBackground(() => {
     tabId: number | undefined,
     type: K,
   ): Promise<K extends 'CMD_SINGLE' ? { ok: boolean; message: string } : { ok: true }> => {
-    if (tabId == null) {
-      return (type === 'CMD_SINGLE' ? { ok: false, message: '未知标签页' } : { ok: true }) as never;
-    }
-    const target = workFrames.get(tabId);
-    if (!target) {
-      console.warn(`[zhida] ${type}: 该标签页还没有任何 work frame 报到，指令未下发`);
-      return (
-        type === 'CMD_SINGLE'
-          ? { ok: false, message: '未检测到答题子页面（请刷新后重试）' }
-          : { ok: true }
-      ) as never;
-    }
     try {
-      const res = await sendToFrame(tabId, target.frameId, type, undefined);
-      return res as never;
+      if (tabId == null) throw Error('未知标签页');
+      const target = await workFrame(tabId);
+      if (!target || target.mode === 'exam-paged') throw Error('未检测到答题子页面，请等待题目加载后重试');
+      const frames = [target.frameId, ...(target.previous ?? [])];
+      let lastErr: unknown;
+      for (const fid of frames) {
+        try {
+          return await sendToFrame(tabId, fid, type, undefined) as never;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      throw lastErr ?? Error('未检测到答题子页面，请等待题目加载后重试');
     } catch (err) {
-      console.warn(
-        `[zhida] ${type} 下发到 frame ${target.frameId} 失败:`,
-        (err as Error).message,
-      );
-      return (
-        type === 'CMD_SINGLE'
-          ? { ok: false, message: `子页面未响应：${(err as Error).message}` }
-          : { ok: true }
-      ) as never;
+      if (type === 'CMD_STOP') return {ok:true} as never;
+      if (type === 'CMD_SINGLE') return {ok:false,message:(err as Error).message} as never;
+      throw err;
     }
   };
 
   onMessage('CHAPTER', async (payload, sender) => {
     const from = sender as { tab?: {id?: number; url?: string}; frameId?: number };
     const id = from.tab?.id;
-    const frame = payload.frame ?? (id == null ? undefined : workFrames.get(id)?.frameId);
-    if (id == null || from.frameId !== 0 || !frame || !from.tab?.url?.includes('/studentstudy'))
+    if (id == null || from.frameId !== 0 || !from.tab?.url?.includes('/studentstudy'))
       throw Error('请进入章节测验，等待题目加载后再试');
-    return { ...await sendToFrame(id, frame, 'CHAPTER', payload), frame };
+    // 仅探测阶段可以查询其他页面。作答、提交、重做和取消始终绑定原页面。
+    if (payload.action === 'probe') {
+      const target = await workFrame(id);
+      if (!target?.frameId) throw Error('未检测到章节测验');
+      const candidates = [target.frameId,...(target.previous ?? [])];
+      const replies = await Promise.all(candidates.map(async frame => {
+        const reply = await sendToFrame(id,frame,'CHAPTER',payload).catch(()=>null);
+        return reply && {...reply,frame};
+      }));
+      const ready = replies.filter(res=>res?.status === 'ready');
+      if (ready.length > 1) {
+        log('测验冲突','检测到多份可答测验');
+        return {status:'end',message:'检测到多份可答测验，请仅保留当前任务后重试'};
+      }
+      if (ready.length === 1) {
+        log('测验就绪',`子页面 ${ready[0]!.frame}`);
+        return ready[0]!;
+      }
+      const done = replies.find(res=>res?.status === 'complete' && res.alreadyDone);
+      if (done) {
+        log('测验已完成',`子页面 ${done.frame}`);
+        return done;
+      }
+      const current = replies.find(Boolean);
+      if (!current) throw Error('当前测验页面未响应');
+      return current;
+    }
+    const frame = payload.frame;
+    if (!frame) throw Error('未绑定测验页面，已停止');
+    const stage={solve:'作答',submit:'提交',result:'判分',retry:'重做',cancel:'取消'}[payload.action];
+    try {
+      const res=await sendToFrame(id,frame,'CHAPTER',payload);
+      if (res.status!=='wait' || payload.action==='submit')
+        log('章节测验 · '+stage,`第 ${payload.round} 轮 · ${res.status}`+(res.status==='end'?' · '+res.message:''));
+      return {...res,frame};
+    } catch(error) {
+      log('测验回执中断',stage);
+      throw error;
+    }
   });
 
-  onMessage('CMD_START', async (_p, sender) =>
-    forwardToWorkFrame((sender as { tab?: { id?: number } }).tab?.id, 'CMD_START'),
-  );
-  onMessage('CMD_STOP', async (_p, sender) =>
-    forwardToWorkFrame((sender as { tab?: { id?: number } }).tab?.id, 'CMD_STOP'),
-  );
+  async function manualQuiz(sender:unknown,action:'probe'|'cancel') {
+    const {tab,frameId}=sender as Source;
+    if (tab?.id==null || frameId!==0 || !tab.url?.includes('/studentstudy')) return;
+    const id=tab.id;
+    const {session}=await videoFor(sender);
+    const replies=await Promise.all(session.playerIds.map(async fid=>{
+      const result=await sendToFrame(id,fid,'VIDEO_INLINE',action).catch(()=>null);
+      return result?.present ? fid : undefined;
+    }));
+    const found=replies.filter((fid):fid is number=>fid!=null);
+    if (action==='cancel' || !found.length) return;
+    if (found.length>1) throw Error('发现多个播放器弹题，请先确认当前播放器');
+    if (session!==videoSessions.get(id)) throw Error('视频页面已变化');
+    return sendToFrame(id,found[0],'VIDEO_INLINE','fill');
+  }
+  onMessage('CMD_START', async (_p,sender)=>{
+    if (await manualQuiz(sender,'probe')) return {ok:true};
+    return forwardToWorkFrame((sender as Source).tab?.id,'CMD_START');
+  });
+  onMessage('CMD_STOP', async (_p,sender)=>{
+    await manualQuiz(sender,'cancel');
+    return forwardToWorkFrame((sender as Source).tab?.id,'CMD_STOP');
+  });
   onMessage('CMD_RETRY', async (_p, sender) =>
     forwardToWorkFrame((sender as { tab?: { id?: number } }).tab?.id, 'CMD_RETRY'),
   );
-  onMessage('CMD_SINGLE', async (_p, sender) =>
-    forwardToWorkFrame((sender as { tab?: { id?: number } }).tab?.id, 'CMD_SINGLE'),
-  );
+  onMessage('CMD_SINGLE', async (_p,sender)=>{
+    const inline=await manualQuiz(sender,'probe');
+    if (inline) return {ok:!!inline.filled,message:inline.filled?'视频弹题已填入，请手动确认':'未能填入视频弹题，请检查播放器'};
+    return forwardToWorkFrame((sender as Source).tab?.id,'CMD_SINGLE');
+  });
 
   // ★ 顶层同步注册唯一监听器；异步响应必须 return true
   browser.runtime.onMessage.addListener(createRouter());

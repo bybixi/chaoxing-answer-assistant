@@ -67,7 +67,7 @@ export default defineContentScript({
           return { ok: true };
         });
         onMessage('CMD_SINGLE', async () => solveCurrentQuestion());
-        void sendToBackground('WORK_HELLO', { mode: 'structured-whole' }).catch(() => {});
+        void sendToBackground('WORK_HELLO', { mode: 'structured-whole', hasQuestions: true }).catch(() => {});
       }
       return;
     }
@@ -76,5 +76,35 @@ export default defineContentScript({
     const role = detectRole();
     if (role === 'work' || role === 'both') startEngine();
     if (role === 'shell' || role === 'both') startShell();
+    if (!isTop && role === 'none' && !/\/knowledge\/cards|\/ananas\/modules\/work\b/i.test(location.href)) {
+      const announceLateQuiz = () => {
+        if (!document.querySelector('.TiMu, .questionLi, .CeYan')) return false;
+        const structured = isExamStylePage();
+        onMessage('CMD_START', async () => {
+          void runWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_STOP', async () => {
+          stopWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_RETRY', async () => {
+          void runWholePage();
+          return { ok: true };
+        });
+        onMessage('CMD_SINGLE', async () => solveCurrentQuestion());
+        void sendToBackground('WORK_HELLO', {
+          mode: structured ? 'structured-whole' : 'legacy',
+          hasQuestions: true,
+        }).catch(() => {});
+        return true;
+      };
+      if (!announceLateQuiz() && document.documentElement) {
+        const obs = new MutationObserver(() => {
+          if (announceLateQuiz()) obs.disconnect();
+        });
+        obs.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    }
   },
 });

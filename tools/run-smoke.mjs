@@ -11,7 +11,7 @@ const server=http.createServer((req,res)=>{
   res.end(fs.readFileSync(f));
 });
 server.listen(0,'127.0.0.1',()=>{
-  const chrome=spawn(path.join(process.env.ProgramFiles,'Google/Chrome/Application/chrome.exe'),['--headless','--disable-background-networking','--no-first-run','--user-data-dir='+path.resolve('.output/test-profile'),'--virtual-time-budget=15000','--dump-dom','http://127.0.0.1:'+server.address().port+'/smoke.html'],{windowsHide:true,timeout:40000});
+  const chrome=spawn(path.join(process.env.ProgramFiles,'Google/Chrome/Application/chrome.exe'),['--headless','--disable-extensions','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--disable-background-networking','--no-first-run','--user-data-dir='+path.resolve('.output/test-profile'),'--virtual-time-budget=15000','--dump-dom','http://127.0.0.1:'+server.address().port+'/smoke.html'],{windowsHide:true,timeout:40000});
   let output='';
   chrome.stdout.on('data',chunk=>output+=chunk);
   chrome.on('close',()=>{console.log(output.slice(0,400));server.close();if(!output.includes('ok,ok,ok,ok,ok 5 BCDAB'))process.exitCode=1;});

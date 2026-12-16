@@ -1,10 +1,11 @@
+import { createInlineQuiz } from './inlineQuiz';
 import { onMessage, sendToBackground } from '../../shared/messaging';
 import type { VideoState } from '../../shared/types/messages';
 import { clampVideoRate, detectVerificationGate } from '../../shared/videoUtils';
 
 export function isVideoFrame(): boolean {
   return (
-    /(?:\/ananas\/modules\/video|\/multimedia\/)/i.test(location.href) ||
+    /(?:\/ananas\/modules\/(?:video|fastvideo)|\/multimedia\/)/i.test(location.href) ||
     !!document.querySelector('video#video_html5_api, .video-js video')
   );
 }
@@ -20,7 +21,10 @@ function findVideo(): HTMLVideoElement | null {
 function isFrameJobFinished(): boolean {
   try {
     const fe = window.frameElement as HTMLElement | null;
-    if (fe?.closest?.('.ans-attach-ct')?.classList.contains('ans-job-finished')) {
+    if (
+      fe?.closest?.('.ans-attach-ct, .ans-job')?.classList.contains('ans-job-finished') ||
+      fe?.closest?.('.ans-job-finished')
+    ) {
       return true;
     }
   } catch {
@@ -36,14 +40,20 @@ function isFrameJobFinished(): boolean {
  */
 export function startVideoHelper(): void {
   let active = false;
+  let instance = crypto.randomUUID();
+  let generation = 0;
+  let away = false;
+  let listeners = new AbortController();
   let targetRate = 1.5;
   let targetMuted = true;
   let endedSent = false;
+  let manualPaused = false;
   let boundVideo: HTMLVideoElement | null = null;
   let lastPushAt = 0;
   let pending: number | undefined;
   let attempts = 0;
   let lastHidden = -Infinity;
+  let lastBlur = -Infinity;
   let lastInteraction = -Infinity;
   const cancelResume = () => {
     window.clearTimeout(pending);
@@ -52,11 +62,16 @@ export function startVideoHelper(): void {
   const interaction = (e: Event) => {
     if (e.isTrusted) {
       lastInteraction = Date.now();
+      if (active && boundVideo?.paused) manualPaused=true;
       cancelResume();
     }
   };
   document.addEventListener('pointerdown', interaction, true);
   document.addEventListener('keydown', interaction, true);
+  window.addEventListener('blur', () => {
+    lastBlur = Date.now();
+    attempts = 0;
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       lastHidden = Date.now();
@@ -70,7 +85,7 @@ export function startVideoHelper(): void {
     return {
       active,
       hasVideo: Boolean(v),
-      playing: Boolean(v && !v.paused && !v.ended),
+      playing: Boolean(v && !v.paused && !v.ended && v.readyState >= 2),
       paused: Boolean(!v || v.paused),
       ended: Boolean(v?.ended),
       currentTime,
@@ -84,10 +99,12 @@ export function startVideoHelper(): void {
   };
 
   const pushState = (extra?: Partial<VideoState>) => {
-    void sendToBackground('VIDEO_STATE', buildState(boundVideo, extra)).catch(() => {});
+    if (away) return;
+    const state = {...buildState(boundVideo, extra),instance};
+    void sendToBackground('VIDEO_STATE', state).catch(() => {});
   };
 
-  const tryPlay = async (v: HTMLVideoElement) => {
+  const tryPlay = async (v: HTMLVideoElement, current: () => boolean) => {
     if (detectVerificationGate(document)) {
       active = false;
       v.pause();
@@ -95,7 +112,7 @@ export function startVideoHelper(): void {
         message: '检测到人机验证/验证码，已暂停等待处理',
         warning: '检测到人机验证/人脸识别，已暂停，请手动完成',
       });
-      return;
+      return '需要人工验证，已暂停';
     }
 
     endedSent = false;
@@ -104,32 +121,59 @@ export function startVideoHelper(): void {
 
     try {
       await v.play();
+      if (!current()) return;
       pushState({ message: `正在播放（${v.playbackRate}×）`, warning: undefined });
     } catch (error) {
-      if (!active || v !== boundVideo || (error as Error).name === 'AbortError') return;
-      // 某些页面需要点击 Video.js 大播放按钮或先静音再触发 play()
+      if (!current() || (error as Error)?.name === 'AbortError' || detectVerificationGate(document)) return;
+      // Edge 媒体自动播放策略或 Video.js 需点击播放控件：先静音并尝试点击播放按钮再触发 play()
       v.muted = true;
       targetMuted = true;
-      const bigBtn = document.querySelector<HTMLElement>('.vjs-big-play-button');
-      if (bigBtn) bigBtn.click();
+      const playCtrl =
+        document.querySelector<HTMLElement>('.vjs-big-play-button') ??
+        document.querySelector<HTMLElement>('.vjs-play-control.vjs-paused');
+      if (playCtrl && !playCtrl.hidden && getComputedStyle(playCtrl).display !== 'none') {
+        playCtrl.click();
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (!current()) return;
+        if (!v.paused && !v.ended) {
+          pushState({ message: `已静音播放（${v.playbackRate}×）`, warning: undefined });
+          return;
+        }
+      }
+      if (!current()) return;
       try {
         await v.play();
+        if (!current()) return;
         pushState({ message: `已静音播放（${v.playbackRate}×）`, warning: undefined });
       } catch (err) {
-        active = false;
-        pushState({
-          message: `浏览器拦截自动播放，请先手动点击一次视频播放（${(err as Error).message}）`,
-        });
+        if (!current() || (err as Error)?.name==='AbortError') return;
+        if ((err as Error)?.name === 'NotAllowedError') {
+          return '浏览器拦截了自动播放（Edge 请在「设置 → Cookie 和网站权限 → 媒体自动播放」中将学习通设为允许）';
+        }
+        return '视频未能启动，请检查播放器或手动播放一次';
       }
     }
   };
 
+  const inline = createInlineQuiz(()=>boundVideo,message=>pushState({message}),async v=>{
+    if (!active || away || v!==boundVideo || !v.isConnected || detectVerificationGate(document)) return;
+    manualPaused=false;
+    const request=generation;
+    const reason=await tryPlay(v,()=>active && generation===request && v===boundVideo);
+    if (reason && request===generation) pushState({message:reason});
+  });
+
   const bindVideoElement = (v: HTMLVideoElement) => {
     if (boundVideo === v) return;
+    listeners.abort();
+    listeners = new AbortController();
     boundVideo = v;
+    manualPaused=false;
+    const listen = (type: string, fn: () => void) =>
+      v.addEventListener(type,()=>{if (!away && v.isConnected && v===boundVideo) fn();},{signal:listeners.signal});
     endedSent = false;
 
-    v.addEventListener('loadedmetadata', () => {
+    listen('loadedmetadata', () => {
       if (active) {
         v.muted = targetMuted;
         v.playbackRate = clampVideoRate(targetRate);
@@ -137,7 +181,10 @@ export function startVideoHelper(): void {
       pushState();
     });
 
-    v.addEventListener('play', () => {
+    listen('play', () => {
+      if (v.paused || v.ended) return;
+      inline.playing();
+      manualPaused=false;
       cancelResume();
       if (active) {
         v.playbackRate = clampVideoRate(targetRate);
@@ -146,17 +193,28 @@ export function startVideoHelper(): void {
       pushState({ message: active ? `正在连播（${v.playbackRate}×）` : '视频播放中' });
     });
 
-    v.addEventListener('pause', () => {
+    listen('pause', () => {
       if (v.ended || !v.paused) return;
+      const interacted=Date.now()-lastInteraction<600;
+      const unfocused=typeof document.hasFocus==='function' && !document.hasFocus();
+      const bgLike=document.hidden || unfocused;
+      if (active && (interacted || !bgLike)) manualPaused=true;
       pushState({ message: active ? '视频已暂停' : '已暂停' });
-      if (!active || Date.now() - lastInteraction < 600 || pending !== undefined) return;
-      // A site may pause on blur just before visibilitychange. Recheck after both events.
+      if (!active || interacted || pending !== undefined) return;
+      inline.scan();
+      // A site may pause on blur just before visibilitychange or when user switches windows.
       const pausedAt = Date.now();
       pending = window.setTimeout(async () => {
         pending = undefined;
+        const lostFocusAt = Math.max(lastHidden, lastBlur);
+        const nowUnfocused = typeof document.hasFocus === 'function' && !document.hasFocus();
+        const bgAfterHide = document.hidden && pausedAt >= lastHidden;
         if (!active || !v.isConnected || v !== boundVideo || !v.paused || v.ended ||
-            v.error || v.seeking || endedSent || (!document.hidden && lastHidden < pausedAt) ||
-            pausedAt - lastHidden > 5000 || lastHidden - pausedAt > 500) return;
+            v.error || v.seeking || endedSent || inline.blocked() ||
+            (!document.hidden && !nowUnfocused && lostFocusAt < pausedAt) ||
+            (!bgAfterHide && pausedAt - lostFocusAt > 5000) ||
+            lostFocusAt - pausedAt > 500) return;
+        manualPaused=false;
         if (detectVerificationGate(document)) {
           active = false;
           pushState({warning:'需要人工验证，已暂停'});
@@ -166,23 +224,24 @@ export function startVideoHelper(): void {
           pushState({message:'后台播放反复暂停，请回到页面检查播放器'});
           return;
         }
+        const request=generation;
         try {
           await v.play();
         } catch {
-          if (active) pushState({ message:'浏览器未允许后台播放，请回到页面继续' });
+          if (active && request===generation && v===boundVideo) pushState({ message:'浏览器未允许后台播放，请回到页面继续' });
         }
       }, 350);
     });
 
-    v.addEventListener('ratechange', () => {
+    listen('ratechange', () => {
       pushState();
     });
 
-    v.addEventListener('volumechange', () => {
+    listen('volumechange', () => {
       pushState();
     });
 
-    v.addEventListener('timeupdate', () => {
+    listen('timeupdate', () => {
       if (active && detectVerificationGate(document)) {
         active = false;
         v.pause();
@@ -199,62 +258,162 @@ export function startVideoHelper(): void {
       }
     });
 
-    v.addEventListener('ended', () => {
-      if (!active || endedSent) return;
+    listen('ended', () => {
+      if (!active || endedSent || !v.ended || inline.blocked()) return;
+      if (detectVerificationGate(document)) {
+        active=false;
+        pushState({warning:'需要人工验证，已暂停'});
+        return;
+      }
       endedSent = true;
+      active = false;
+      const request=++generation;
       pushState({ ended: true, message: '本视频播放完毕，准备切换下一任务…' });
-      void sendToBackground('VIDEO_ENDED', undefined).catch(() => {});
+      const event = {instance};
+      void sendToBackground('VIDEO_ENDED',event).catch(async () => {
+        await new Promise(resolve=>setTimeout(resolve,500));
+        if (!away && request===generation && event.instance===instance && endedSent)
+          await sendToBackground('VIDEO_ENDED',event).catch(()=>{});
+      });
     });
   };
 
-  const initialVideo = findVideo();
-  if (initialVideo) bindVideoElement(initialVideo);
-
-  // 向 SW 报到（携带是否已完成任务点）
-  void sendToBackground('VIDEO_HELLO', {
-    alreadyFinished: isFrameJobFinished(),
-    hasVideo: Boolean(initialVideo),
-  }).catch(() => {});
-
-  // 监听异步挂载的视频标签
-  if (!initialVideo) {
-    const observer = new MutationObserver(() => {
-      const v = findVideo();
-      if (v) {
-        observer.disconnect();
-        bindVideoElement(v);
-        void sendToBackground('VIDEO_HELLO', {
-          alreadyFinished: isFrameJobFinished(),
-          hasVideo: true,
-        }).catch(() => {});
-        pushState();
-      }
-    });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-    window.setTimeout(() => observer.disconnect(), 30_000);
+  // Video.js can replace its element long after the iframe loaded.
+  function announce() {
+    void sendToBackground('VIDEO_HELLO', {
+      alreadyFinished: isFrameJobFinished(), hasVideo: Boolean(boundVideo), instance,
+    }).catch(()=>{});
   }
-
+  function refresh() {
+    if (away) return;
+    const next = findVideo();
+    if (next === boundVideo) return;
+    cancelResume();
+    inline.cancel();
+    listeners.abort();
+    active = false;
+    generation++;
+    instance = crypto.randomUUID();
+    boundVideo = null;
+    if (next) bindVideoElement(next);
+    announce();
+  }
+  onMessage('VIDEO_PROBE',()=>{
+    const v=boundVideo;
+    if (away || !v?.isConnected) return {instance,attached:false};
+    const blocked=detectVerificationGate(document);
+    if (blocked && active) {
+      inline.cancel();
+      active=false;
+      generation++;
+      cancelResume();
+      v.pause();
+      pushState({warning:'需要人工验证，已暂停'});
+    }
+    const {playing,ended,currentTime,duration}=buildState(v);
+    const jobDone = isFrameJobFinished();
+    const effectivelyEnded = ended || (active && jobDone && v.paused && duration > 0 && currentTime >= duration - 1);
+    if (active && v.paused && !effectivelyEnded) inline.scan();
+    return {instance,attached:true,playing,ended:effectivelyEnded,finished:jobDone,currentTime,blocked,quiz:inline.blocked(),
+      ready:v.readyState>=2 && !v.seeking && !v.error && pending===undefined,
+      manualPaused:manualPaused && v.paused && !effectivelyEnded};
+  });
+  onMessage('VIDEO_INLINE',async action=>{
+    const present=inline.present();
+    if (action==='cancel') inline.cancel();
+    if (action==='fill' && present) return {present,filled:await inline.answer(false)};
+    return {present};
+  });
   onMessage('VIDEO_CMD', async (cmd) => {
-    const v = boundVideo ?? findVideo();
-    if (v && boundVideo !== v) bindVideoElement(v);
+    const v = findVideo();
+    if (boundVideo !== v) {
+      refresh();
+      if (cmd.action==='start' && (!v || 'resumeInstance' in cmd)) {
+        return {ok:true,playing:false,replacing:!v,reason:'播放器正在替换'};
+      }
+    }
 
     switch (cmd.action) {
+      case 'setMixed': {
+        if (active) inline.enable(cmd.mixed);
+        return {ok:true};
+      }
       case 'start': {
+        if (away) return {ok:true,playing:false,reason:'播放器已离场'};
+        // A recovery command can arrive after a user pause, end or DOM replacement.
+        if ('resumeInstance' in cmd) {
+          if (cmd.resumeInstance!==instance || inline.blocked() || !v || v.ended || endedSent || v.seeking ||
+              v.error || v.readyState<2 || pending!==undefined || (manualPaused && v.paused))
+            return {ok:true,playing:false,reason:'播放器状态已变化，等待重新检查'};
+        }
+        manualPaused=false;
         cancelResume();
         attempts = 0;
         active = true;
         if (typeof cmd.rate === 'number') targetRate = clampVideoRate(cmd.rate);
         if (typeof cmd.muted === 'boolean') targetMuted = cmd.muted;
         if (!v) {
+          active=false;
           pushState({ message: '未找到 <video> 播放器（等待加载）' });
-          return { ok: true };
+          return { ok:true, playing:false, reason:'播放器仍在加载' };
         }
-        await tryPlay(v);
-        return { ok: true };
+        // A missing source or an interrupted play() must not count as a started player.
+        const request = ++generation;
+        inline.enable(!!cmd.mixed);
+        if (inline.blocked()) return {ok:true,playing:false,waitingQuiz:true};
+        const deadline = Date.now()+12000;
+        const hasSource = () => !!(v.currentSrc || v.getAttribute('src')?.trim() || v.srcObject ||
+          v.querySelector('source[src]:not([src=""])') || v.readyState);
+        const current = () => active && !manualPaused && request===generation && v.isConnected && v===boundVideo;
+        if (!hasSource() && current()) {
+          const bigBtn = document.querySelector<HTMLElement>('.vjs-big-play-button');
+          if (bigBtn && !bigBtn.hidden && getComputedStyle(bigBtn).display !== 'none') {
+            bigBtn.click();
+          }
+        }
+        while (!hasSource() && Date.now()<deadline && current()) {
+          await new Promise(resolve=>setTimeout(resolve,200));
+        }
+        if (current() && !hasSource()) {
+          active=false;
+          return {ok:true,playing:false,reason:'等待视频源超时，请检查播放器后重试'};
+        }
+        let reason: string | undefined;
+        for (let attempt=0;attempt<2;attempt++) {
+          if (!current()) break;
+          let timer: number | undefined;
+          let expired=false;
+          try {
+            reason=await Promise.race([tryPlay(v,()=>!expired && current()),new Promise<undefined>(resolve=>{
+              timer=window.setTimeout(resolve,8000);
+            })]);
+          } finally { expired=true; window.clearTimeout(timer); }
+          if (active && request===generation && inline.blocked()) return {ok:true,playing:false,waitingQuiz:true};
+          if (!current()) break;
+          // 真实网络流下 play() 已成功但首帧仍在缓冲（readyState < 2），给缓冲留出窗口避免误判停播
+          if (!v.paused && !v.ended && v.readyState < 2) {
+            const bufDeadline = Date.now() + 3500;
+            while (current() && !v.paused && !v.ended && v.readyState < 2 && Date.now() < bufDeadline) {
+              await new Promise(resolve => setTimeout(resolve, 150));
+            }
+          }
+          if (active && request===generation && inline.blocked()) return {ok:true,playing:false,waitingQuiz:true};
+          if (!current()) break;
+          if (!v.paused && !v.ended && v.readyState >= 2) return {ok:true,playing:true};
+          if (!attempt) await new Promise(resolve=>setTimeout(resolve,500));
+        }
+        if (request===generation && active && !manualPaused) {
+          active=false;
+          v.pause();
+        }
+        return {ok:true,playing:false,reason:reason ?? '视频未能启动，请检查播放器或手动播放一次'};
       }
       case 'stop': {
+        inline.cancel();
+        generation++;
         cancelResume();
         active = false;
+        manualPaused = true;
         v?.pause();
         pushState({ message: '视频连播已停止' });
         return { ok: true };
@@ -271,6 +430,32 @@ export function startVideoHelper(): void {
         pushState();
         return { ok: true };
       }
+    }
+  });
+  const initial = findVideo();
+  if (initial) bindVideoElement(initial);
+  announce();
+  const observer = new MutationObserver(()=>{
+    if (!boundVideo?.isConnected) refresh();
+    if (active && boundVideo?.paused) inline.scan();
+  });
+  observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','hidden','aria-hidden','style']});
+  window.addEventListener('pagehide',()=>{
+    away=true;
+    inline.cancel();
+    generation++;
+    if (active) boundVideo?.pause();
+    active=false;
+    cancelResume();
+    void sendToBackground('VIDEO_GONE',{instance}).catch(()=>{});
+  });
+  window.addEventListener('pageshow',e=>{
+    if (!e.persisted) return;
+    away=false;
+    if (findVideo()!==boundVideo) refresh();
+    else {
+      instance=crypto.randomUUID();
+      announce();
     }
   });
 }

@@ -5,6 +5,7 @@ import { extractJson } from './extractJson';
 import { AI_TIMEOUT_MS, requestWithRetry } from './request';
 import { fetchImagesAsDataUrls } from '../imageFetch';
 import { getSettings } from '../storage';
+import { sameApiEndpoint, validateApiBase } from '../settingsSanitize';
 import type { Answer, Question, SolveResult } from '../types/question';
 import type { Settings } from '../types/settings';
 
@@ -110,6 +111,10 @@ async function chatCompletion(
     }
     // 只有 400/422 参数兼容错误才继续降级尝试，401/403/429/5xx 直接退出交给重试或报错
     if (res.status !== 400 && res.status !== 422) break;
+    const detail = await res.text().catch(() => '');
+    if (i === styles.length - 1 || !/thinking|reasoning[_ -]?effort|temperature/i.test(detail)) {
+      throw new Error(`HTTP ${res.status} ${detail.slice(0, 200)}`);
+    }
   }
 
   if (!res || !res.ok) {
@@ -120,21 +125,31 @@ async function chatCompletion(
 
   const json = (await res.json()) as {
     choices?: {
+      finish_reason?: string;
       message?: { content?: string; reasoning_content?: string };
     }[];
   };
-  const msg = json.choices?.[0]?.message;
-  const content = msg?.content ?? '';
+  const choice = json?.choices?.[0];
+  const msg = choice?.message;
+  const incomplete = choice?.finish_reason === 'length' || choice?.finish_reason === 'content_filter';
+  const content = !incomplete && typeof msg?.content === 'string' ? msg.content.trim() : '';
   const reasoning = msg?.reasoning_content ?? '';
-  // 个别端点在思考模式下把最终答案遗漏在 content，兜底用思维链解析
-  return { content: content || reasoning, reasoning };
+  // 推理草稿可能包含已被推翻的答案，不能作为最终回复。
+  return { content, reasoning };
 }
 
 /** 测试模型连通性（设置页使用） */
 export async function testConnection(
   override?: Partial<Settings>,
 ): Promise<{ ok: boolean; message: string; latencyMs?: number }> {
-  const s = { ...(await getSettings()), ...(override ?? {}) };
+  const saved = await getSettings();
+  const s = { ...saved, ...override };
+  if (typeof s.apiBase !== 'string' || !validateApiBase(s.apiBase).ok) {
+    return { ok: false, message: '请检查 API 地址' };
+  }
+  if (saved.apiKey && saved.apiKey === s.apiKey && !sameApiEndpoint(saved.apiBase, s.apiBase)) {
+    return { ok: false, message: 'API 地址已更换，请使用新地址对应的密钥' };
+  }
   if (!s.apiBase || !s.apiKey || !s.model) {
     return { ok: false, message: '请先填写 API 地址、API Key 和文本模型名' };
   }
@@ -236,12 +251,14 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
     const raw = extractJson(text);
     if (!raw) {
       lastReason = '模型输出不是合法 JSON';
-      messages.push({ role: 'assistant', content: text });
-      messages.push({ role: 'user', content: buildRetryPrompt(lastReason) });
+      if (text) {
+        messages.push({ role: 'assistant', content: text });
+        messages.push({ role: 'user', content: buildRetryPrompt(lastReason) });
+      }
       continue;
     }
 
-    const answer = normalizeAnswer(raw, question);
+    const answer = normalizeForPage(raw, question);
     const v = validateAnswer(question, answer);
     if (v.ok) {
       const conf = answer.confidence ?? 1;
@@ -259,6 +276,18 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
   }
 
   return { answer: null, reason: `校验未通过: ${lastReason}` };
+}
+
+// 旧版页面保留 A/B 键，回填按键精确查找。仅在语义能唯一定位时转换。
+function normalizeForPage(raw: Record<string, unknown>, question: Question): Answer {
+  const answer = normalizeAnswer(raw, question);
+  if (question.type === 'judge' && question.options.length === 2 &&
+      question.options.every(o => /^[AB]$/.test(o.key)) && answer.selections?.length === 1) {
+    const matches = question.options.filter(o =>
+      normalizeAnswer({ answer: o.key }, question).selections?.[0] === answer.selections![0]);
+    if (matches.length === 1) answer.selections = [matches[0].key];
+  }
+  return answer;
 }
 
 /** 构造用户消息（有图时用多模态格式，并附"第N张图是什么"的说明） */
@@ -307,9 +336,9 @@ async function reviewLowConfidenceAnswer(
     return { answer: null, reason: `置信度过低(${originalConf.toFixed(2)})，复核输出无法解析，留空` };
   }
 
-  const reviewed = normalizeAnswer(raw, question);
+  const reviewed = normalizeForPage(raw, question);
   const reviewValid = validateAnswer(question, reviewed).ok;
-  const verdict = String(raw.verdict ?? '').toLowerCase();
+  const verdict = typeof raw.verdict === 'string' ? raw.verdict.trim().toLowerCase() : '';
   const rconf = reviewed.confidence ?? 0;
   const same = isSameAnswer(candidate, reviewed, question.type);
 

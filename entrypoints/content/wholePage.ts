@@ -133,6 +133,12 @@ async function runWholePageInner(rethink: boolean): Promise<RunState | undefined
     await broadcast({ ...state, notes: [...(state.notes ?? [])] });
   };
   await push();
+  if (cancelled) {
+    state.active = false;
+    state.phase = 'stopped';
+    await push({message:'已停止'});
+    return state;
+  }
 
   // ★ retries=1（只对跨进程消息瞬断兜底一次），AI 网络重试已在 SW 的 solveQuestion 内完成
   const scheduler = new Scheduler<SolveResult>({

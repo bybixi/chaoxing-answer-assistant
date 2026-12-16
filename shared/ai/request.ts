@@ -5,9 +5,10 @@ function isTimeoutError(err: unknown): boolean {
     typeof err === 'object' && err !== null && 'name' in err
       ? String((err as { name: unknown }).name)
       : '';
-  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  if (name === 'TimeoutError') return true;
   const msg = String((err as Error)?.message ?? err);
-  return /timed?\s*out|aborted/i.test(msg);
+  if (/(?:^\s*|\bHTTP\s+)[45]\d\d\b/i.test(msg)) return false;
+  return /timed?\s*out/i.test(msg);
 }
 
 /**

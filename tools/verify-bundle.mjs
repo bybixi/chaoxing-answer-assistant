@@ -39,6 +39,14 @@ const cases = [
   ['content', ct, '答题卡上找不到第', 'P2-3 导航失败上报'],
   ['content', ct, '本题已填', '既有中文串（对照组2）'],
   ['options', opt, '已按有效范围修正', 'P1-5 设置页钳制提示'],
+  ['options', opt, 'diagnostics-refresh', '设置页日志入口'],
+  ['content', ct, '等待播放器反馈', '视频弹题回执核对'],
+  ['content', ct, 'MIXED_FLOW', '课程联动恢复'],
+  ['background', bg, '视频停滞，尝试恢复', '后台播放恢复'],
+  ['background', bg, 'requestKeepAwake', '系统级防息屏保活'],
+  ['background', bg, 'autoDiscardable', 'Edge 防睡眠标签页守卫'],
+  ['background', bg, 'zhida-watchdog', '原生 alarms 后台巡检'],
+  ['content', ct, 'wakeLock', '页面层屏幕保活'],
 ];
 
 let pass = 0;
@@ -48,3 +56,4 @@ for (const [area, src, needle, desc] of cases) {
   console.log(`${how ? '✓' : '✗'} [${area}] ${desc}${how ? ` (${how})` : ''}`);
 }
 console.log(`\n${pass}/${cases.length} 通过`);
+if (pass !== cases.length) process.exitCode = 1;

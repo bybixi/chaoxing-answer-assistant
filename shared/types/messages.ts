@@ -19,11 +19,13 @@ export interface VideoState {
   chapterTitle?: string;
   message?: string;
   warning?: string;
+  yieldQuiz?: boolean;
 }
 
 export type VideoCmd =
-  | { action: 'start'; rate?: number; muted?: boolean; mixed?: boolean }
+  | { action: 'start'; rate?: number; muted?: boolean; mixed?: boolean; resumeInstance?:string }
   | { action: 'stop' }
+  | { action: 'setMixed'; mixed:boolean }
   | { action: 'setRate'; rate: number }
   | { action: 'setMute'; muted: boolean };
 
@@ -65,21 +67,21 @@ type Req<F, R> = { req: F; res: R };
  *  - 旧版作业页（dowork）继续走 CMD_START/ANSWER_ONE 那套
  */
 export interface MessageMap {
-  WORK_HELLO: Req<{ mode?: WorkMode } | void, { ok: true }>;
+  WORK_HELLO: Req<{ mode?: WorkMode; hasQuestions?: boolean } | void, { ok: true }>;
   ENGINE_STATE: Req<RunState, { ok: true }>;
 
   RUN_CMD: Req<'start' | 'stop' | 'retry', { ok: true }>;
-  WORK_STEP: Req<WorkCmd, { ok: true }>;
+  WORK_STEP: Req<WorkCmd & { runId: string }, { ok: true }>;
 
   /** PARSE 完成上报；paperIndex=答题卡上的实际位置。SW 返回下一题下标（null = 采集结束） */
-  QUESTION_PARSED: Req<{ question: Question; totalInPaper: number; paperIndex: number }, { goto: number | null }>;
+  QUESTION_PARSED: Req<{ runId: string; question: Question; totalInPaper: number; paperIndex: number }, { goto: number | null }>;
 
   /** 回填取答案；SW 返回答案（跳转目标改为在 FILL_RESULT 中决定，避免末题多跳页） */
-  FILL_REQUEST: Req<{ qid: string; paperIndex: number }, { answer: Answer | null; reason?: string; goto: number | null }>;
+  FILL_REQUEST: Req<{ runId: string; qid: string; paperIndex: number }, { answer: Answer | null; reason?: string; goto: number | null }>;
   /** 回填结果上报：filled=已填 / empty=留空 / failed=失败；SW 返回下一题下标 */
-  FILL_RESULT: Req<{ qid: string; paperIndex?: number; kind: 'filled' | 'empty' | 'failed'; reason?: string }, { ok: true; goto: number | null }>;
+  FILL_RESULT: Req<{ runId: string; qid: string; paperIndex?: number; kind: 'filled' | 'empty' | 'failed'; reason?: string }, { ok: true; goto: number | null }>;
   /** 逐题导航失败（答题卡找不到目标题等） */
-  NAV_ERROR: Req<{ phase: 'collect' | 'fill'; index: number; reason: string }, { ok: true }>;
+  NAV_ERROR: Req<{ runId: string; phase: 'collect' | 'fill'; index: number; reason: string }, { ok: true }>;
 
   QUERY_STATE: Req<void, { state: RunState | null }>;
 
@@ -93,17 +95,23 @@ export interface MessageMap {
   OPEN_OPTIONS: Req<void, { ok: true }>;
 
   /* ── 视频连播与章节推进 ── */
-  VIDEO_HELLO: Req<{ alreadyFinished?: boolean; hasVideo?: boolean }, { ok: true }>;
-  VIDEO_CMD: Req<VideoCmd, { ok: true }>;
+  VIDEO_HELLO: Req<{ alreadyFinished?: boolean; hasVideo?: boolean; instance?: string }, { ok: true }>;
+  VIDEO_GONE: Req<{instance:string}, {ok:true}>;
+  VIDEO_PROBE: Req<void,{instance:string; attached:boolean; quiz?:boolean; ended?:boolean; finished?:boolean; playing?:boolean; ready?:boolean; currentTime?:number; manualPaused?:boolean; blocked?:boolean}>;
+  MIXED_FLOW: Req<{action:'restore'|'running'|'quiz'|'stop'; seen?:string[]; reason?:string}, {seen?:string[]}>;
+  DIAGNOSTICS: Req<'list'|'clear',{entries:{time:number;event:string;detail:string}[]}>;
+  VIDEO_INLINE: Req<'probe'|'fill'|'cancel',{present:boolean;filled?:boolean}>;
+  VIDEO_CMD: Req<VideoCmd, { ok: true; waitingQuiz?:boolean; playing?: boolean; replacing?: boolean; reason?: string }>;
   VIDEO_STATE: Req<VideoState, { ok: true }>;
-  VIDEO_ENDED: Req<void, { ok: true }>;
+  VIDEO_ENDED: Req<{instance:string}, { ok: true }>;
+  CHAPTER_STATUS: Req<void, {kind:'quiz'|'document'|'verification'|'unknown';key:string}>;
   CHAPTER_NEXT: Req<void, { ok: boolean; message: string; chapterTitle?: string }>;
-  QUERY_VIDEO_STATE: Req<void, { state: VideoState | null }>;
+  QUERY_VIDEO_STATE: Req<void, { state: VideoState | null; active?:boolean }>;
 
   /* ── 整卷/嵌套 iframe 作业页（由 SW 转发给 work frame） ── */
   ANSWER_ONE: Req<{ question: Question }, SolveResult>;
-  CHAPTER: Req<{ action: 'probe' | 'solve' | 'submit' | 'result' | 'retry' | 'cancel'; frame?: number; title?: string; round: number; token: string },
-    { frame?: number; title?: string; status: 'complete' | 'wait' | 'ready' | 'retry' | 'end'; message: string }>;
+  CHAPTER: Req<{ resume?:{count:number;max:number}; action: 'probe' | 'solve' | 'submit' | 'result' | 'retry' | 'cancel'; frame?: number; title?: string; round: number; token: string },
+    { resume?:{count:number;max:number}; frame?: number; title?: string; alreadyDone?: boolean; status: 'complete' | 'wait' | 'ready' | 'retry' | 'end'; message: string }>;
   CMD_START: Req<void, { ok: true }>;
   CMD_STOP: Req<void, { ok: true }>;
   CMD_RETRY: Req<void, { ok: true }>;

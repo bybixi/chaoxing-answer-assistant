@@ -3,11 +3,13 @@ import { onMessage, sendToBackground } from '../../../shared/messaging';
 import type { RunState, VideoState } from '../../../shared/types/messages';
 import { nextThemeMode, setThemeMode, subscribeTheme, THEME_LABEL, type ThemeMode } from '../../../shared/theme';
 import { formatTime } from '../../../shared/videoUtils';
+import { getSettings } from '../../../shared/storage';
+import { createScreenWakeLock } from '../../../shared/wakeLock';
 import { solveCurrentQuestion } from '../single';
 import { runWholePage, stopWholePage } from '../wholePage';
 import { detectPageShape, isExamPage, isExamStylePage } from '../parse/exam';
-import { bindChapter } from '../chapterQuiz';
-import { findNextChapterTarget, isStudyPage } from '../chapterDom';
+import { bindChapter } from '../chapterFlow';
+import { isStudyPage } from '../chapterDom';
 
 /**
  * 浮球指令中心（顶层 frame，Shadow DOM 隔离，完整适配浅色 / 深色 / 跟随系统）。
@@ -612,18 +614,19 @@ export function startShell(): void {
         <div class="kpi err"><div class="kpi-val" id="zd-fail">0</div><div class="kpi-lbl">失败</div></div>
       </div>
 
-      <div class="msg" id="zd-msg">打开作业页后点击「开始」</div>
+      <div class="msg" id="zd-msg">${isStudyPage()?'单独答题只填答案。需要提交并继续播放，请选择联动。':'打开作业页后点击「开始」'}</div>
       <div class="diag" id="zd-diag"></div>
       <div class="notes" id="zd-notes"></div>
       <div class="single" id="zd-single"></div>
 
       <div class="row">
-        <button type="button" class="primary" id="zd-start">开始整卷</button>
+        <button type="button" class="primary" id="zd-start">${isStudyPage()?'整卷仅填答案':'开始整卷'}</button>
         <button type="button" class="danger" id="zd-stop">停止</button>
       </div>
       <div class="row">
         <button type="button" id="zd-current">只答当前题</button>
       </div>
+      ${isStudyPage()?'<div class="row"><button type="button" class="primary" id="zd-quiz-flow">联动 · 测验提交后继续播放</button></div>':''}
     </div>
 
     <div class="pane" id="zd-pane-video">
@@ -650,13 +653,13 @@ export function startShell(): void {
 
       <div class="msg" id="zd-v-msg">打开课程视频页后点击「开始连播」</div>
       <div id="zd-chapter-row" hidden>
-        <div class="row"><button type="button" id="zd-chapter">连播视频 + 自动章节测验</button></div>
-        <div class="diag on" id="zd-mixed-note">仅当前课程 · 未满分且允许重做时再试一次</div>
+        <div class="row"><button type="button" class="primary" id="zd-chapter">联动 · 视频弹题与章节测验</button></div>
+        <div class="diag on" id="zd-mixed-note">联动会自动提交。章节测验未满分且允许重做时再试一次。</div>
       </div>
       <div class="v-warn" id="zd-v-warn"></div>
 
       <div class="row">
-        <button type="button" class="primary" id="zd-v-start">开始连播</button>
+        <button type="button" id="zd-v-start">仅连播视频</button>
         <button type="button" class="danger" id="zd-v-stop">停止</button>
       </div>
       <div class="row">
@@ -706,6 +709,20 @@ export function startShell(): void {
   let wasBusy = false;
   let quizBusy = false;
   let videoBusy = false;
+  let mixedBusy = false;
+  const screenLock = createScreenWakeLock();
+  const syncScreenLock = () => {
+    const active = videoBusy || mixedBusy;
+    if (!active) {
+      screenLock.setActive(false);
+      return;
+    }
+    void getSettings()
+      .then((cfg) => {
+        screenLock.setActive(Boolean((videoBusy || mixedBusy) && cfg.enabled && cfg.videoKeepAwake !== false));
+      })
+      .catch(() => {});
+  };
   let solvePollTimer: number | undefined;
   let currentVideoRate = 1.5;
   let currentVideoMuted = true;
@@ -921,12 +938,13 @@ export function startShell(): void {
 
     const busy = s.active && (s.phase === 'collect' || s.phase === 'solve' || s.phase === 'fill');
     quizBusy = busy;
-    ball.classList.toggle('running', quizBusy || videoBusy);
-    tab.classList.toggle('running', quizBusy || videoBusy);
+    ball.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+    tab.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+    syncScreenLock();
     const startBtn = shadow.querySelector('#zd-start') as HTMLButtonElement | null;
     if (startBtn) startBtn.disabled = busy;
 
-    if (busy && !wasBusy && !open && !hidden) {
+    if (busy && !wasBusy && !open && !hidden && !shadow.querySelector<HTMLButtonElement>('#zd-chapter')?.disabled) {
       open = true;
       panel.classList.add('open');
       switchPane('quiz');
@@ -969,8 +987,9 @@ export function startShell(): void {
     if (!quizBusy) {
       ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
     }
-    ball.classList.toggle('running', quizBusy || videoBusy);
-    tab.classList.toggle('running', quizBusy || videoBusy);
+    ball.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+    tab.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+    syncScreenLock();
 
     shadow.querySelectorAll<HTMLButtonElement>('#zd-v-rates .v-chip[data-rate]').forEach((chip) => {
       const r = Number(chip.dataset.rate);
@@ -995,7 +1014,58 @@ export function startShell(): void {
   };
 
   // ────────────────────────── 事件接线 ──────────────────────────
-  if (isStudyPage()) bindChapter(shadow, () => quizBusy);
+  if (isStudyPage()) {
+    const quizFlowBtn = shadow.querySelector<HTMLButtonElement>('#zd-quiz-flow');
+    bindChapter(shadow, () => quizBusy, {
+      getVideoOptions: () => ({ rate: currentVideoRate, muted: currentVideoMuted }),
+      onStateChange: (running) => {
+        mixedBusy = running;
+        ball.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+        tab.classList.toggle('running', quizBusy || videoBusy || mixedBusy);
+        syncScreenLock();
+        if (quizFlowBtn) {
+          quizFlowBtn.disabled = running;
+          quizFlowBtn.textContent = running ? '联动运行中' : '联动 · 测验提交后继续播放';
+        }
+      },
+    });
+    quizFlowBtn?.addEventListener('click',()=>{
+      switchPane('video');
+      shadow.querySelector<HTMLButtonElement>('#zd-chapter')?.click();
+    });
+  }
+  // A plain video run also needs a top-page heartbeat. A lost ended event
+  // otherwise produces no more messages to wake a suspended service worker.
+  let checkingVideo = false;
+  let checkActive = false;
+  let videoRevision = 0;
+  const checkVideo = async () => {
+    if (checkingVideo) return;
+    checkingVideo = true;
+    const revision = videoRevision;
+    try {
+      const {state,active} = await sendToBackground('QUERY_VIDEO_STATE',undefined);
+      if (revision !== videoRevision) return;
+      checkActive = active ?? !!state?.active;
+      renderVideo(state);
+    } catch { /* wait for the next heartbeat */ }
+    finally { checkingVideo=false; }
+  };
+  const pulse = () => {
+    if ((checkActive || videoBusy) && !shadow.querySelector<HTMLButtonElement>('#zd-chapter')?.disabled)
+      void checkVideo();
+  };
+  window.setInterval(pulse,15000);
+  window.addEventListener('pageshow',pulse);
+  window.addEventListener('focus',()=>{
+    screenLock.onVisible();
+    pulse();
+  });
+  document.addEventListener('visibilitychange',()=>{
+    screenLock.onVisible();
+    pulse();
+  });
+  window.addEventListener('pagehide',()=>screenLock.setActive(false));
   shadow.querySelector('#zd-start')!.addEventListener('click', () => {
     const shape = detectPageShape();
     const diagBox = shadow.querySelector('#zd-diag') as HTMLElement;
@@ -1069,6 +1139,8 @@ export function startShell(): void {
   });
 
   onMessage('VIDEO_STATE', async (state) => {
+    videoRevision++;
+    checkActive=state.active;
     renderVideo(state);
     return { ok: true };
   });
@@ -1111,17 +1183,6 @@ export function startShell(): void {
   });
 
   shadow.querySelector('#zd-v-next')?.addEventListener('click', async () => {
-    if (isStudyPage()) {
-      const target = findNextChapterTarget(document);
-      if (!target) {
-        setText('zd-v-msg', '已到达最后一节（未找到更多未完成章节）');
-        return;
-      }
-      target.el.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior });
-      target.el.click();
-      setText('zd-v-msg', `已切换到：${target.label}`);
-      return;
-    }
     const res = await sendToBackground('CHAPTER_NEXT', undefined).catch((err: unknown) => ({
       ok: false,
       message: (err as Error).message,
@@ -1145,8 +1206,6 @@ export function startShell(): void {
     void sendToBackground('QUERY_STATE', undefined)
       .then((r) => render((r as { state: RunState | null }).state))
       .catch(() => {});
-    void sendToBackground('QUERY_VIDEO_STATE', undefined)
-      .then((r) => renderVideo((r as { state: VideoState | null }).state))
-      .catch(() => {});
+    void checkVideo();
   })();
 }

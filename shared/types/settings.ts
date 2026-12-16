@@ -38,6 +38,7 @@ export interface Settings {
   videoMuted: boolean;       // 默认静音（符合浏览器自动播放策略）
   videoAutoNext: boolean;    // 播完自动切换下一个任务点/章节
   videoAutoStart: boolean;   // 进入学习页自动开始连播
+  videoKeepAwake: boolean;   // 连播/联动运行期间防止系统息屏与休眠
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -67,4 +68,5 @@ export const DEFAULT_SETTINGS: Settings = {
   videoMuted: true,
   videoAutoNext: true,
   videoAutoStart: false,
+  videoKeepAwake: true,
 };

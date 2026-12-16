@@ -22,6 +22,7 @@ const BOOL_KEYS: (keyof Settings)[] = [
   'videoMuted',
   'videoAutoNext',
   'videoAutoStart',
+  'videoKeepAwake',
 ];
 const VALID_EFFORTS = new Set(['low', 'medium', 'high']);
 
@@ -39,8 +40,14 @@ export function sanitizeSettings(raw: unknown): SanitizeResult {
   const patch: Record<string, unknown> = {};
   let clamped = false;
 
+  // 地址或密钥类型错误时不能只采用另一半，避免错误地与旧配置配对。
+  for (const key of ['apiBase', 'apiKey']) {
+    if (Object.hasOwn(obj, key) && typeof obj[key] !== 'string') {
+      return { ok: false, error: 'API 地址和 API Key 必须是字符串' };
+    }
+  }
   for (const k of STRING_KEYS) {
-    if (!(k in obj) || obj[k] === undefined || obj[k] === null) continue;
+    if (!Object.hasOwn(obj, k)) continue;
     if (typeof obj[k] !== 'string') continue;
     const trimmed = (obj[k] as string).trim();
     if (k === 'thinkingEffort') {
@@ -50,9 +57,13 @@ export function sanitizeSettings(raw: unknown): SanitizeResult {
       patch[k] = trimmed;
     }
   }
+  if (typeof patch.apiBase === 'string' && patch.apiBase) {
+    const check = validateApiBase(patch.apiBase);
+    if (!check.ok) return check;
+  }
 
   for (const k of BOOL_KEYS) {
-    if (!(k in obj) || obj[k] === undefined) continue;
+    if (!Object.hasOwn(obj, k)) continue;
     if (typeof obj[k] === 'boolean') patch[k] = obj[k];
   }
 
@@ -60,10 +71,13 @@ export function sanitizeSettings(raw: unknown): SanitizeResult {
     keyof Settings,
     { min: number; max: number },
   ][]) {
-    if (!(k in obj) || obj[k] === undefined || obj[k] === null || obj[k] === '') continue;
-    const num = typeof obj[k] === 'number' ? obj[k] : Number(obj[k]);
+    if (!Object.hasOwn(obj, k)) continue;
+    const value = obj[k];
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) continue;
+    const num = Number(value);
     if (!Number.isFinite(num)) continue;
-    const next = Math.min(range.max, Math.max(range.min, num));
+    const rounded = k === 'minConfidence' || k === 'videoRate' ? num : Math.trunc(num);
+    const next = Math.min(range.max, Math.max(range.min, rounded));
     if (next !== num) clamped = true;
     patch[k] = next;
   }
@@ -86,11 +100,25 @@ export function validateApiBase(
   if (!trimmed) return { ok: false, error: 'API 地址不能为空' };
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-      return { ok: false, error: 'API 地址必须以 http:// 或 https:// 开头' };
+    if (!/^https?:\/\/[^/]/i.test(trimmed) || /[\s\\?#]/.test(trimmed)) {
+      return { ok: false, error: '请填写完整 HTTP(S) 地址，不含空格、查询参数或片段' };
+    }
+    if (parsed.username || parsed.password || parsed.hostname.includes('*')) {
+      return { ok: false, error: 'API 地址不能包含登录信息或通配符' };
     }
     return { ok: true, origin: parsed.origin };
   } catch {
     return { ok: false, error: 'API 地址格式不合法（示例：https://api.deepseek.com）' };
   }
+}
+
+/** 与 ai/client 的 joinUrl 一致，根地址、/v1 和完整端点可能指向同一请求。 */
+export function sameApiEndpoint(a: string, b: string): boolean {
+  function endpoint(base: string): string {
+    const url = base.trim().replace(/\/+$/, '');
+    if (url.endsWith('/chat/completions')) return new URL(url).href;
+    return new URL(url + (/\/v\d+$/.test(url) ? '' : '/v1') + '/chat/completions').href;
+  }
+  return typeof a === 'string' && typeof b === 'string' &&
+    validateApiBase(a).ok && validateApiBase(b).ok && endpoint(a) === endpoint(b);
 }

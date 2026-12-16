@@ -54,7 +54,9 @@ export function parseCurrentExamQuestionFromDom(): {
  * 只判断 DOM 约定，不判断"逐题还是整卷"。
  */
 export function isExamStylePage(): boolean {
-  return !!document.querySelector('.questionLi .mark_name, .TiMu .Zy_TItle ~ .stem_answer [onclick*="addChoice"], .singleQuesId .TiMu .Zy_ulTop li .num_option[data]');
+  return !!document.querySelector(
+    '.questionLi .mark_name, .TiMu .Zy_TItle ~ .stem_answer [onclick*="addChoice"], .singleQuesId .TiMu .Zy_ulTop li .num_option[data], .singleQuesId .TiMu .Zy_ulTop li .num_option_dx[data], .singleQuesId .TiMu .Zy_ulBottom li .num_option[data]',
+  );
 }
 
 /**
@@ -73,6 +75,7 @@ function collectQuestionContainers(): HTMLElement[] {
       el.querySelector('.mark_name') !== null ||
       el.querySelector(SELECTORS.examOptionItem) !== null ||
       el.querySelector('[onclick*="addChoice"]') !== null ||
+      el.querySelector('.num_option[data], .num_option_dx[data]') !== null ||
       el.querySelector('input[type=radio], input[type=checkbox], input[type=text]') !== null,
   );
 
@@ -268,7 +271,7 @@ export function parseCurrentExamQuestion(
   }
 
   // 先提取选项节点，便于 resolveType 仅检查选项区而不是整个题干
-  let optEls = Array.from(el.querySelectorAll<HTMLElement>(chapter ? '.Zy_ulTop > li' : SELECTORS.examOptionItem));
+  let optEls = Array.from(el.querySelectorAll<HTMLElement>(chapter ? '.Zy_ulTop > li, .Zy_ulBottom > li' : SELECTORS.examOptionItem));
   if (chapter) optEls = optEls.filter(row => row.querySelector('.num_option[data],.num_option_dx[data]'));
   if (optEls.length === 0) {
     optEls = Array.from(el.querySelectorAll<HTMLElement>('[onclick*="addChoice"]'));
@@ -295,10 +298,10 @@ export function parseCurrentExamQuestion(
     // 判断题协议键映射：优先按文本语义判定，仅当文本无法区分时回退 pageKey（避免 A.错 被错标为 对）
     let key = pageKey;
     if (type === 'judge') {
-      if (/^(对|正确|√)/.test(text)) key = '对';
-      else if (/^(错|错误|×)/.test(text)) key = '错';
-      else if (/^(对|正确|√|A)$/i.test(pageKey)) key = '对';
-      else if (/^(错|错误|×|B)$/i.test(pageKey)) key = '错';
+      if (/^(对|正确|√|✓|true)$/i.test(text) || /^(对|正确|√|✓)$/i.test(keyText)) key = '对';
+      else if (/^(错|错误|×|✗|false)$/i.test(text) || /^(错|错误|×|✗)$/i.test(keyText)) key = '错';
+      else if (/^(对|正确|√|✓|A|true)$/i.test(pageKey)) key = '对';
+      else if (/^(错|错误|×|✗|B|false)$/i.test(pageKey)) key = '错';
     }
 
     optionInputs.push({ key, pageKey, input: keySpan, label: optEl });

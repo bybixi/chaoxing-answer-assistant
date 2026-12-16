@@ -46,6 +46,7 @@
         <a class="nav-link" href="#sec-schedule"><span class="nav-num">03</span>并发与限流调度</a>
         <a class="nav-link" href="#sec-video"><span class="nav-num">04</span>视频连播助手</a>
         <a class="nav-link" href="#sec-backup"><span class="nav-num">05</span>配置备份与迁移</a>
+        <a class="nav-link" href="#sec-diagnostics"><span class="nav-num">06</span>运行日志</a>
       </aside>
 
       <main class="content">
@@ -273,8 +274,19 @@
                 <span class="switch-track"></span>
               </span>
             </label>
+
+            <label class="toggle-item">
+              <div class="toggle-info">
+                <div class="toggle-title">刷课期间防止屏幕息屏与休眠</div>
+                <div class="toggle-sub">连播或联动运行中自动保持系统唤醒，防止超时息屏导致停刷；停止、播完或关闭页面后自动恢复正常息屏</div>
+              </div>
+              <span class="switch">
+                <input type="checkbox" id="videoKeepAwake" />
+                <span class="switch-track"></span>
+              </span>
+            </label>
           </div>
-          <div class="hint" style="margin-top:10px;">视频助手仅通过标准 HTML5 播放器倍速与自动切集运行，若遇人机验证/人脸识别会自动暂停等待人工处理。</div>
+          <div class="hint" style="margin-top:10px;">视频助手仅通过标准 HTML5 播放器倍速与自动切集运行，内置防休眠与 Edge 防睡眠标签页保活；若 Edge 提示拦截自动播放，请在「设置 → Cookie 和网站权限 → 媒体自动播放」中允许学习通。</div>
         </section>
 
         <!-- 05 配置备份与迁移 -->
@@ -292,6 +304,26 @@
             <button type="button" id="import" class="btn btn-success">导入配置</button>
           </div>
           <div class="hint" style="margin-top:8px;">导出文本包含明文 API Key，请妥善保管切勿外发。</div>
+        </section>
+
+        <section class="card" id="sec-diagnostics" aria-labelledby="diagnostics-title">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title" id="diagnostics-title">运行日志</h2>
+              <p class="card-desc">仅保存在本机，最多 500 条、256 KiB。达到任一上限后，最早的记录会被移除。</p>
+            </div>
+            <span class="pill-tag">最新在前</span>
+          </div>
+          <div class="diagnostics-toolbar">
+            <span role="status" id="diagnostics-status">点击刷新读取最近日志</span>
+            <div class="btn-row">
+              <button type="button" id="diagnostics-refresh" class="btn btn-secondary">刷新</button>
+              <button type="button" id="diagnostics-export" class="btn btn-secondary" disabled>导出日志</button>
+              <button type="button" id="diagnostics-clear" class="btn" disabled>清空日志</button>
+            </div>
+          </div>
+          <ol class="diagnostics-list" id="diagnostics-list" aria-label="最近日志" tabindex="0" hidden></ol>
+          <p class="hint">日志与配置分开导出。JSON 文件仅包含当前列表中的记录。分享前请检查内容，确认没有个人信息。</p>
         </section>
       </main>
     </div>

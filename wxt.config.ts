@@ -28,7 +28,7 @@ export default defineConfig({
   manifest: {
     name: '智答',
     description: '学习通作业/考试自动答题助手（个人学习辅助工具）',
-    version: '1.1.4',
+    version: '2.0.2',
     ...(fixedKey ? { key: fixedKey } : {}),
     minimum_chrome_version: '116',
     // 只保留真正用到的权限（storage）
@@ -36,7 +36,7 @@ export default defineConfig({
     // "Permission 'debugger' cannot be listed as optional" 并丢弃它。
     // 本项目改用「直调页面 addChoice」实现回填，已不需要 debugger。
     // 若将来必须用 CDP 真实输入，把它加进下面的 permissions 数组（会多一条权限提示）。
-    permissions: ['storage'],
+    permissions: ['storage', 'power', 'alarms'],
     host_permissions: [...CHAOXING, ...AI_HOSTS, 'https://*.cldisk.com/*'],
     // 支持用户配置自定义 OpenAI 兼容接口（保存时按需动态申请该域名权限）
     optional_host_permissions: ['https://*/*', 'http://*/*'],

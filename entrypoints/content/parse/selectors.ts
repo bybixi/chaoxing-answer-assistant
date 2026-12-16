@@ -44,8 +44,8 @@ export const SELECTORS = {
   editor: 'div.edui-editor, script[src*="ueditor"]',
 } as const;
 
-/** 判定当前 frame 是否为答题页 */
-export const WORK_URL_PATTERN = /exam-ans|reVersionTest|\/work\/|dowork|mooc-ans/i;
+/** 判定当前 frame 是否为答题页（排除 cards 容器与视频/文档等非答题模块） */
+export const WORK_URL_PATTERN = /exam-ans|reVersionTest|\/work(?:\/|\?|$)|dowork|doHomeWork/i;
 
 /** 从题干前缀识别题型（旧版作业页用） */
 export const TYPE_PREFIX: RegExp[] = [

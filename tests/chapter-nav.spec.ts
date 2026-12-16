@@ -8,6 +8,26 @@ describe('chapterDom 章节与任务点推进测试', () => {
     document.body.innerHTML = '';
   });
 
+  it('跳过零任务、锁定章节和已完成项，识别下一章数字角标',()=>{
+    document.body.innerHTML = `
+      <div class="posCatalog_select posCatalog_active" id="cur12"><a>第一章末节</a></div>
+      <div id="cur20"><a>第二章</a><span class="catalog_points_yi">0</span></div>
+      <div id="cur21" class="locked"><a>锁定</a></div>
+      <div id="cur22"><a>已完成</a><span class="icon_Completed"></span></div>
+      <div id="cur23"><a>下个任务</a><span class="catalog_points_er">3</span></div>`;
+    expect(findNextChapterTarget()?.label).toBe('下个任务');
+  });
+  it('活动标记落在内部 dct 节点时只推进一个任务',()=>{
+    document.body.innerHTML='<ul class="prev_ul"><li><span id="dct1" class="active">1</span></li><li><span id="dct2">2</span></li></ul>';
+    expect(findNextChapterTarget()?.el.id).toBe('dct2');
+  });
+  it('目录未就绪时不用第一章兜底，只用可用的下一节按钮',()=>{
+    document.body.innerHTML='<div id="cur1"><a>第一章</a></div>';
+    expect(findNextChapterTarget()).toBeNull();
+    document.body.insertAdjacentHTML('beforeend','<button id="prevNextFocusNext">下一节</button>');
+    expect(findNextChapterTarget()?.el.id).toBe('prevNextFocusNext');
+  });
+
   it('mooc2：同一节有多个任务点标签时优先切到下一个 .prev_ul li', () => {
     document.body.innerHTML = `
       <ul class="prev_ul">

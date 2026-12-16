@@ -41,19 +41,23 @@ export function startEngine(): void {
   let scheduler: Scheduler<SolveResult> | null = null;
   let lastQuestions: Question[] = [];
   let cancelled = false;
+  let starting = false;
 
   const broadcast = () => {
     void sendToBackground('ENGINE_STATE', { ...state }).catch(() => {});
   };
 
   const runOnce = async () => {
+    if (starting || scheduler) return;
+    cancelled = false;
     // 若动态异步加载后变成了结构化页，直接切换走新版整卷就地作答
     if (isExamStylePage()) {
       await runWholePage();
       return;
     }
-    if (scheduler) return; // 已在跑
-    const s = await getSettings();
+    starting = true;
+    const s = await getSettings().finally(() => { starting = false; });
+    if (cancelled) return;
     if (!s.enabled) {
       state.phase = 'stopped';
       state.active = false;
@@ -62,7 +66,6 @@ export function startEngine(): void {
       return;
     }
 
-    cancelled = false;
     // 始终重新采集 DOM，避免复用 SPA 换页后失效的旧节点引用
     const questions = collectNow();
     if (!questions.length) {
@@ -162,20 +165,24 @@ export function startEngine(): void {
   onMessage('QUERY_STATE', async () => ({ state: { ...state } }));
 
   // ── 侦测 ──
-  void sendToBackground('WORK_HELLO', { mode: 'legacy' }).catch(() => {});
+  void sendToBackground('WORK_HELLO', {
+    mode: 'legacy',
+    hasQuestions: Boolean(document.querySelector('.TiMu, .questionLi')),
+  }).catch(() => {});
   const signal = { stopped: false };
   watchForQuestions(
     () => {
+      if (scheduler || starting || cancelled) return;
       if (isExamStylePage()) {
         void getSettings().then((s) => {
-          if (s.autoRun && s.enabled) void runWholePage();
+          if (!cancelled && s.autoRun && s.enabled) void runWholePage();
         });
         return;
       }
       collectNow();
       broadcast();
       void getSettings().then((s) => {
-        if (s.autoRun && s.enabled) void runOnce();
+        if (!cancelled && s.autoRun && s.enabled) void runOnce();
       });
     },
     signal,

@@ -21,20 +21,20 @@ export function startExamEngine(): void {
    * 防重入：页面加载慢时，SW 的 HELLO 补发与上一步遗留可能双发 PARSE/FILL，
    * 导致双跳转、navCount 虚高、计数错乱。处理中就忽略新指令。
    */
-  let busy = false;
+  let busyRun: string | undefined;
 
   // 报到；若 SW 侧 run 进行中，会立刻收到 WORK_STEP（跨导航续命）
   void sendToBackground('WORK_HELLO', { mode: 'exam-paged' }).catch(() => {});
 
   onMessage('WORK_STEP', async (cmd) => {
-    if (busy) return { ok: true };
-    busy = true;
+    if (busyRun === cmd.runId) return { ok: true };
+    busyRun = cmd.runId;
     try {
-      if (cmd.cmd === 'PARSE') await doParse(cmd.cursor);
-      else if (cmd.cmd === 'FILL') await doFill(cmd.cursor);
+      if (cmd.cmd === 'PARSE') await doParse(cmd.cursor, cmd.runId);
+      else if (cmd.cmd === 'FILL') await doFill(cmd.cursor, cmd.runId);
     } finally {
       // 正常路径下本页面即将被导航销毁；导航失败时才会走到这里，恢复可接受新指令
-      busy = false;
+      if (busyRun === cmd.runId) busyRun = undefined;
     }
     return { ok: true };
   });
@@ -58,11 +58,14 @@ export function startExamEngine(): void {
    * ★ 只有 li.click() 一条路可走：内容脚本跑在 isolated world。
    * 答题卡缺项时通过 NAV_ERROR 上报（无论是采集还是回填阶段都能立刻终止报错）。
    */
-  async function navigateTo(index: number, phase: 'collect' | 'fill'): Promise<void> {
-    const li = document.querySelectorAll<HTMLElement>('li[data-asq]')[index];
+  async function navigateTo(index: number, phase: 'collect' | 'fill', runId: string): Promise<void> {
+    if (busyRun !== runId) return;
+    const target = listQuestionRefs()[index];
+    const li = target && Array.from(document.querySelectorAll<HTMLElement>('li[data-asq]'))
+      .find(item => item.getAttribute('data-asq') === target.qid);
     if (!li) {
       await sendToBackground('NAV_ERROR', {
-        phase,
+        runId, phase,
         index,
         reason: `答题卡上找不到第 ${index + 1} 项，无法切题（当前题未处理）`,
       }).catch(() => {});
@@ -85,46 +88,47 @@ export function startExamEngine(): void {
   }
 
   /** 答题卡上当前题的实际位置（li.current 的下标）—— 不依赖从第 1 题开始 */
-  function currentPaperIndex(): number {
-    const lis = Array.from(document.querySelectorAll<HTMLElement>('li[data-asq]'));
-    const idx = lis.findIndex((li) => li.classList.contains('current'));
-    return idx >= 0 ? idx : 0;
+  function currentPaperIndex(qid: string, fallback: number): number {
+    const refs = listQuestionRefs();
+    const current = document.querySelector('li.current[data-asq]')?.getAttribute('data-asq');
+    const index = refs.findIndex(r => r.qid === (current || qid));
+    return index >= 0 ? index : fallback;
   }
 
   // ── 第一步：解析当前题并上报 ──
-  async function doParse(cursor: number): Promise<void> {
+  async function doParse(cursor: number, runId: string): Promise<void> {
     const el = await currentEl();
     const totalInPaper = listQuestionRefs().length;
     const qid = el?.getAttribute('data') ?? '';
-    const paperIndex = currentPaperIndex();
+    const paperIndex = currentPaperIndex(qid, cursor);
     const parsed: ParsedQuestion | null = el ? parseCurrentExamQuestion({ qid, index: paperIndex }, el) : null;
 
     const res = await sendToBackground('QUESTION_PARSED', {
-      question: parsed?.data ?? placeholder(qid, cursor),
+      runId, question: parsed?.data ?? placeholder(qid, paperIndex),
       totalInPaper,
       paperIndex,
     }).catch(() => ({ goto: null as number | null }));
 
-    if (res.goto != null) await navigateTo(res.goto, 'collect');
+    if (res.goto != null) await navigateTo(res.goto, 'collect', runId);
     // goto == null：采集结束，SW 自己进入 solve 阶段
   }
 
   // ── 第二步：回填当前题 ──
-  async function doFill(cursor: number): Promise<void> {
+  async function doFill(cursor: number, runId: string): Promise<void> {
     const el = await currentEl();
     if (!el) {
       const res = await sendToBackground('FILL_RESULT', {
-        qid: `unknown_${cursor}`,
+        runId, qid: `unknown_${cursor}`,
         paperIndex: cursor,
         kind: 'failed',
         reason: '题目容器未渲染',
       }).catch(() => ({ ok: true as const, goto: null as number | null }));
-      if (res.goto != null) await navigateTo(res.goto, 'fill');
+      if (res.goto != null) await navigateTo(res.goto, 'fill', runId);
       return;
     }
     const qid = el.getAttribute('data') ?? '';
-    const paperIndex = currentPaperIndex();
-    const req = await sendToBackground('FILL_REQUEST', { qid, paperIndex }).catch(() => ({
+    const paperIndex = currentPaperIndex(qid, cursor);
+    const req = await sendToBackground('FILL_REQUEST', { runId, qid, paperIndex }).catch(() => ({
       answer: null as null,
       reason: '通信失败',
       goto: null as number | null,
@@ -133,6 +137,7 @@ export function startExamEngine(): void {
     let kind: 'filled' | 'empty' | 'failed' = 'empty';
     let reason: string | undefined = req.reason;
 
+    if (busyRun !== runId) return;
     if (req.answer) {
       const parsed = parseCurrentExamQuestion({ qid, index: paperIndex }, el);
       if (parsed) {
@@ -146,13 +151,13 @@ export function startExamEngine(): void {
     }
 
     const res = await sendToBackground('FILL_RESULT', {
-      qid,
+      runId, qid,
       paperIndex,
       kind,
       reason,
     }).catch(() => ({ ok: true as const, goto: null as number | null }));
 
-    if (res.goto != null) await navigateTo(res.goto, 'fill');
+    if (res.goto != null) await navigateTo(res.goto, 'fill', runId);
   }
 
   async function fillOne(parsed: ParsedQuestion, answer: Answer) {

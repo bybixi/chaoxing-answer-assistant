@@ -22,7 +22,13 @@ tests/fixtures/
 # ── 临时/调试脚本（按白名单保留 tools 下的正式工具）──
 tools/*
 !tools/update-chrome.ps1
+!tools/verify-chrome-install.ps1
+!tools/mixed-smoke.mjs
+!tools/inline-smoke.mjs
+!tools/fixtures/
+!tools/fixtures/*.js
 !tools/run-smoke.mjs
+!tools/video-smoke.mjs
 !tools/image-smoke.mjs
 !tools/make-icon.py
 !tools/preview-icon.py

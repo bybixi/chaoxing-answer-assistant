@@ -30,6 +30,7 @@ const S = {
   optionsMain: read('entrypoints/options/main.ts'),
   ueditor: read('entrypoints/content/fill/ueditor.ts'),
   pkg: read('package.json'),
+  lock: JSON.parse(read('package-lock.json')),
   wxt: read('wxt.config.ts'),
 };
 
@@ -47,16 +48,17 @@ const CHECKS = [
   // ── P1 中危 ──
   ['M1', '中', 'run 绑定 tabId', S.bg, ['tabId: number | null', 'run.tabId = tabId']],
   ['M1', '中', '运行期回包按 tab 过滤', S.bg, ['非本轮标签页']],
-  ['M1', '中', 'HELLO 只认本轮 tab', S.bg, ['tabId === run.tabId']],
+  ['M1', '中', 'HELLO 只认本轮 tab', S.bg, ["payload.mode === 'exam-paged' && ownsRun(sender,runId)"]],
   ['M2', '中', '运行中忽略 start', S.bg, ['if (run.active) return { ok: true }']],
   ['M2', '中', '浮球开始按钮防重入', read('entrypoints/content/ui/floatBall.ts'), ['startBtn.disabled = busy']],
   ['M5', '中', '就地作答停止真正停调度器', S.wholePage, ['activeScheduler', 'activeScheduler?.stop()']],
   ['M6', '中', '容器口径统一', S.parseExam, ['collectQuestionContainers'], '两处共用'],
   ['M7', '中', '选项图片送模型', S.client, ['MAX_IMAGES_PER_QUESTION', '选项'], '行为需真机'],
   ['M7', '中', '提示词指明附图', S.prompt, ['见附图：选项']],
-  ['M8', '中', '设置页数值钳制', S.optionsMain, ['NUMBER_RANGES', 'clampedNotice']],
+  ['M8', '中', '设置页数值钳制', S.optionsMain + read('shared/settingsSanitize.ts'),
+    ['NUMBER_RANGES', 'sanitizeSettings(raw)', 'result.clamped', 'if (next !== num) clamped = true']],
   ['M8', '中', '空值跳过（不存 0）', S.optionsMain, ["el.value.trim() === ''"]],
-  ['M4', '中', 'WORK_STEP 防重入', S.examEngine, ['let busy = false']],
+  ['M4', '中', 'WORK_STEP 防重入', S.examEngine, ['busyRun === cmd.runId']],
   ['M3', '中', '导航死代码已清理', S.examEngine, ['只有 li.click() 一条路可走']],
   ['M3', '中', '导航缺项上报失败', S.examEngine, ['答题卡上找不到第']],
 
@@ -68,19 +70,19 @@ const CHECKS = [
   ['M11', '中', '恢复完成前不判续跑', S.bg, ['await restorePromise']],
 
   // ── P3 低危 ──
-  ['L1', '低', 'confidence 缺省 0.5', S.validate, ['?? 0.5']],
+  ['L1', '低', 'confidence 缺省 0.5', S.validate, ['? Number(score) : 0.5', 'Math.max(0, conf)) : 0.5']],
   ['L2', '低', 'joinUrl 认 /vN 结尾', S.client, ['/\\/v\\d+$/']],
   ['L3', '低', '图片大小上限', S.imageFetch, ['MAX_IMAGE_BYTES']],
   ['L3', '低', '图片类型嗅探', S.imageFetch, ['sniffImageType']],
   ['L5', '低', '考试页分支限定顶层', S.contentIndex, ['window.top === window']],
-  ['L6', '低', 'package.json 版本同步', S.pkg, ['"version": "1.0.13"']],
-  ['L6', '低', 'manifest 版本', S.wxt, ["version: '1.0.13'"]],
+  ['L6', '低', 'package.json 与锁文件版本同步', [S.lock.version, S.lock.packages[''].version].map(v=>v===JSON.parse(S.pkg).version).join(','), ['true,true']],
+  ['L6', '低', 'manifest 版本', S.wxt, [`version: '${JSON.parse(S.pkg).version}'`]],
   ['L8', '低', 'legacy 稳定题目 id', S.parseLegacy, ['stableId']],
   ['L9', '低', 'stop 后不再发请求', S.sched, ['record.status = \'skipped\'']],
 
   // ── 需真机确认 / 本轮补修 ──
   ['M12', '中', 'UEditor 二级路径补同步事件', S.ueditor,
-    ['keyup', 'textarea[id^="ueditor"]', '尚未在真实作业页验证过'], '本轮自审发现遗漏后补修；行为需真机'],
+    ['keyup', 'textarea[id^="ueditor"]', 'setNativeValue(mirror, html)', "mirror.dispatchEvent(new Event('blur'", 'textarea.blur()'], '行为需真机'],
 ];
 
 /**
@@ -110,6 +112,7 @@ for (const [id, level, desc, src, needles, note] of CHECKS) {
 }
 console.log(`\n合计 ${pass}/${CHECKS.length} 条核验通过`);
 if (failed.length) {
+  process.exitCode = 1;
   console.log('\n未通过明细:');
   for (const f of failed) console.log(`  - [${f.id}] ${f.desc}`);
 }

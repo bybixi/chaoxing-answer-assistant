@@ -18,11 +18,15 @@ export function formatTime(seconds: number): string {
 }
 
 function isVisibleModal(el: HTMLElement): boolean {
-  if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
-  if (el.style.display === 'none' || el.style.visibility === 'hidden') return false;
-  if (typeof getComputedStyle === 'function') {
-    const cs = getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+  for (let node: HTMLElement | null = el; node; node = node.parentElement) {
+    if (node.hidden || node.getAttribute('aria-hidden') === 'true') return false;
+    if (node.style.display === 'none' || node.style.visibility === 'hidden' || node.style.opacity === '0') {
+      return false;
+    }
+    if (typeof getComputedStyle === 'function') {
+      const cs = getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    }
   }
   return true;
 }

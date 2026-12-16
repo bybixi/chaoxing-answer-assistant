@@ -1,9 +1,10 @@
 import { browser } from '#imports';
 import { getSettings, saveSettings } from '../../shared/storage';
 import { sendToBackground } from '../../shared/messaging';
-import { NUMBER_RANGES, sanitizeSettings, validateApiBase } from '../../shared/settingsSanitize';
+import { sameApiEndpoint, sanitizeSettings } from '../../shared/settingsSanitize';
 import { setThemeMode, subscribeTheme, type ThemeMode } from '../../shared/theme';
 import type { Settings } from '../../shared/types/settings';
+import { bindDiagnostics } from './diagnostics';
 
 const FIELDS: (keyof Settings)[] = [
   'apiBase',
@@ -28,6 +29,7 @@ const CHECKS: (keyof Settings)[] = [
   'videoMuted',
   'videoAutoNext',
   'videoAutoStart',
+  'videoKeepAwake',
 ];
 
 function syncWidgetsFromForm(): void {
@@ -93,8 +95,29 @@ function syncWidgetsFromForm(): void {
   });
 }
 
+let keyBase = '';
+let boundKey = '';
+let revision = 0;
+
+function invalidateTest(): void {
+  revision++;
+  setConnBanner('hide');
+}
+
+function checkKeyBinding(): void {
+  const base = (document.getElementById('apiBase') as HTMLInputElement).value.trim();
+  const key = document.getElementById('apiKey') as HTMLInputElement;
+  if (key.value.trim() && key.value.trim() === boundKey && !sameApiEndpoint(keyBase, base)) {
+    key.value = '';
+    toast('API 地址已切换，请重新填写 API Key', 'var(--warn)');
+  }
+}
+
 /** 把设置回填到表单 */
 function fillForm(s: Settings): void {
+  keyBase = s.apiBase;
+  boundKey = String(s.apiKey ?? '').trim();
+  invalidateTest();
   for (const k of FIELDS) {
     const el = document.getElementById(k) as HTMLInputElement | null;
     if (el) el.value = String(s[k] ?? '');
@@ -131,11 +154,11 @@ function setConnBanner(kind: 'ok' | 'err' | 'info' | 'hide', msg = ''): void {
   el.textContent = msg;
 }
 
-let clampedNotice = false;
+
 
 function collectRawPatch(): Record<string, unknown> {
   const raw: Record<string, unknown> = {};
-  clampedNotice = false;
+  checkKeyBinding();
 
   for (const k of FIELDS) {
     const el = document.getElementById(k) as HTMLInputElement | null;
@@ -151,8 +174,6 @@ function collectRawPatch(): Record<string, unknown> {
     const num = Number(el.value);
     if (!Number.isFinite(num)) continue;
 
-    const range = NUMBER_RANGES[k];
-    if (range && (num < range.min || num > range.max)) clampedNotice = true;
     raw[k] = num;
   }
 
@@ -163,24 +184,19 @@ function collectRawPatch(): Record<string, unknown> {
   return raw;
 }
 
-/** 若用户填了非预设域名的 apiBase，按需向浏览器申请该 origin 的主机权限 */
-async function ensureOriginPermission(apiBase: string): Promise<boolean> {
-  if (!apiBase) return true;
-  const check = validateApiBase(apiBase);
-  if (!check.ok) {
-    toast(check.error, 'var(--danger)');
-    return false;
-  }
-  const pattern = `${check.origin}/*`;
+async function ensureOriginPermission(apiBase?: string): Promise<void> {
+  if (!apiBase) return;
+  // Chrome 主机匹配模式按协议和主机申请，密钥绑定仍区分端口和路径。
+  const url = new URL(apiBase);
+  const permissions = { origins: [url.protocol + '//' + url.hostname + '/*'] };
+  const perms = browser.permissions;
   try {
-    const perms = browser.permissions;
-    if (!perms?.contains || !perms?.request) return true;
-    const has = await perms.contains({ origins: [pattern] });
-    if (has) return true;
-    return await perms.request({ origins: [pattern] });
+    if (await perms.contains(permissions)) return;
+    if (await perms.request(permissions)) return;
   } catch {
-    return true;
+    throw new Error('无法检查或申请 API 主机访问权限');
   }
+  throw new Error('未授予 API 主机访问权限，操作已取消');
 }
 
 function bindInteractiveControls(): void {
@@ -214,6 +230,8 @@ function bindInteractiveControls(): void {
       const baseInput = document.getElementById('apiBase') as HTMLInputElement | null;
       const modelInput = document.getElementById('model') as HTMLInputElement | null;
       if (baseInput && chip.dataset.base) baseInput.value = chip.dataset.base;
+      checkKeyBinding();
+      invalidateTest();
       if (modelInput && chip.dataset.model) {
         modelInput.placeholder = chip.dataset.model;
         if (!modelInput.value.trim()) modelInput.value = chip.dataset.model;
@@ -224,6 +242,18 @@ function bindInteractiveControls(): void {
 
   // API Key 显隐切换
   const keyInput = document.getElementById('apiKey') as HTMLInputElement | null;
+  const baseInput = document.getElementById('apiBase') as HTMLInputElement;
+  baseInput.addEventListener('change', () => {
+    checkKeyBinding();
+    invalidateTest();
+  });
+  keyInput?.addEventListener('input', () => {
+    keyBase = baseInput.value.trim();
+    boundKey = keyInput.value.trim();
+  });
+  for (const id of ['apiBase', 'apiKey', 'model', 'thinking', 'thinkingEffort']) {
+    document.getElementById(id)?.addEventListener('input', invalidateTest);
+  }
   const eyeBtn = document.getElementById('toggle-key');
   eyeBtn?.addEventListener('click', () => {
     if (!keyInput) return;
@@ -264,6 +294,7 @@ function bindInteractiveControls(): void {
   document.querySelectorAll<HTMLButtonElement>('#effort-seg .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (effortSel && btn.dataset.effort) {
+        invalidateTest();
         effortSel.value = btn.dataset.effort;
         syncWidgetsFromForm();
       }
@@ -282,65 +313,64 @@ async function init(): Promise<void> {
   }
 
   bindInteractiveControls();
+  bindDiagnostics();
   fillForm(await getSettings());
 
-  document.getElementById('save')?.addEventListener('click', async () => {
-    const raw = collectRawPatch();
-    const apiBase = String(raw.apiBase ?? '');
-    if (apiBase) {
-      const check = validateApiBase(apiBase);
-      if (!check.ok) {
-        toast(check.error, 'var(--danger)');
-        return;
-      }
-      const granted = await ensureOriginPermission(apiBase);
-      if (!granted) {
-        toast('未授予该 API 域名访问权限，接口请求可能被拦截', 'var(--warn)');
-      }
-    }
+  async function persist(raw: unknown, importing: boolean): Promise<void> {
+    const result = sanitizeSettings(raw);
+    if (!result.ok) throw new Error(result.error);
+    const { patch } = result;
+    if (!Object.keys(patch).length) throw new Error('没有有效的配置项');
+    if (patch.apiKey && !patch.apiBase) throw new Error('请同时提供 API 地址和 API Key');
+    const start = revision;
+    await ensureOriginPermission(patch.apiBase);
+    if (start !== revision) throw new Error('接口配置已变化，请重新操作');
+    const saved = await saveSettings(patch);
+    if (start === revision) fillForm(saved);
+    const corrected = result.clamped || (patch.minGapMs ?? saved.minGapMs) !== saved.minGapMs;
+    const message = importing ? '导入成功 ✓' : '已保存 ✓';
+    toast(corrected ? message + '（部分参数已按有效范围修正）' : message,
+      corrected ? 'var(--warn)' : 'var(--success)');
+  }
 
-    const sanitized = sanitizeSettings(raw);
-    if (!sanitized.ok) {
-      toast(sanitized.error, 'var(--danger)');
-      return;
-    }
-    const saved = await saveSettings(sanitized.patch);
-    fillForm(saved);
-    if (clampedNotice || sanitized.clamped) {
-      toast('已保存 ✓（部分数值已按有效范围修正）', 'var(--warn)');
-    } else {
-      toast('已保存 ✓');
-    }
-  });
-
-  const testBtn = document.getElementById('test') as HTMLButtonElement | null;
-  testBtn?.addEventListener('click', async () => {
-    const raw = collectRawPatch();
-    const sanitized = sanitizeSettings(raw);
-    if (!sanitized.ok) {
-      toast(sanitized.error, 'var(--danger)');
-      setConnBanner('err', sanitized.error);
-      return;
-    }
-    const apiBase = String(sanitized.patch.apiBase ?? '');
-    if (apiBase) {
-      const check = validateApiBase(apiBase);
-      if (!check.ok) {
-        toast(check.error, 'var(--danger)');
-        setConnBanner('err', check.error);
-        return;
+  const saveBtn = document.getElementById('save') as HTMLButtonElement;
+  const importBtn = document.getElementById('import') as HTMLButtonElement;
+  for (const button of [saveBtn, importBtn]) {
+    button.addEventListener('click', async () => {
+      const importing = button === importBtn;
+      saveBtn.disabled = importBtn.disabled = true;
+      try {
+        const raw = importing
+          ? JSON.parse((document.getElementById('cfg') as HTMLTextAreaElement).value)
+          : collectRawPatch();
+        await persist(raw, importing);
+      } catch (err) {
+        const message = err instanceof SyntaxError ? '请粘贴合法的 JSON 配置' : (err as Error).message;
+        toast((importing ? '导入失败：' : '保存失败：') + message, 'var(--danger)');
+      } finally {
+        saveBtn.disabled = importBtn.disabled = false;
       }
-      await ensureOriginPermission(apiBase);
-    }
+    });
+  }
 
+  const testBtn = document.getElementById('test') as HTMLButtonElement;
+  testBtn.addEventListener('click', async () => {
     testBtn.disabled = true;
-    toast('正在测试连接…', 'var(--accent)');
-    setConnBanner('info', '正在向模型端点发送测试请求…');
+    const start = revision;
     try {
-      const res = await sendToBackground('TEST_CONNECTION', sanitized.patch);
+      const result = sanitizeSettings(collectRawPatch());
+      if (!result.ok) throw new Error(result.error);
+      const { apiBase, apiKey, model, thinking, thinkingEffort } = result.patch;
+      if (!apiBase || !apiKey || !model) throw new Error('请先填写 API 地址、API Key 和文本模型名');
+      await ensureOriginPermission(apiBase);
+      if (revision !== start) return;
+      setConnBanner('info', '正在向模型端点发送测试请求…');
+      const res = await sendToBackground('TEST_CONNECTION', { apiBase, apiKey, model, thinking, thinkingEffort });
+      if (revision !== start) return;
       toast(res.message, res.ok ? 'var(--success)' : 'var(--danger)');
       setConnBanner(res.ok ? 'ok' : 'err', res.message);
     } catch (err) {
+      if (revision !== start) return;
       const msg = `测试失败：${(err as Error).message}`;
       toast(msg, 'var(--danger)');
       setConnBanner('err', msg);
@@ -362,37 +392,6 @@ async function init(): Promise<void> {
       toast('已导出到下方文本框，请手动复制', 'var(--warn)');
     }
   });
-
-  // ── 导入配置（严格白名单与范围校验） ──
-  document.getElementById('import')?.addEventListener('click', async () => {
-    const ta = document.getElementById('cfg') as HTMLTextAreaElement | null;
-    const raw = ta?.value.trim() ?? '';
-    if (!raw) {
-      toast('先把导出的配置粘进文本框', 'var(--danger)');
-      return;
-    }
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      const sanitized = sanitizeSettings(parsed);
-      if (!sanitized.ok) {
-        toast(`导入失败：${sanitized.error}`, 'var(--danger)');
-        return;
-      }
-      const apiBase = String(sanitized.patch.apiBase ?? '');
-      if (apiBase && !validateApiBase(apiBase).ok) {
-        toast('导入失败：API 地址格式不合法', 'var(--danger)');
-        return;
-      }
-      const saved = await saveSettings(sanitized.patch);
-      fillForm(saved);
-      toast(
-        sanitized.clamped ? '导入成功 ✓（越界参数已修正）' : '导入成功 ✓',
-        sanitized.clamped ? 'var(--warn)' : 'var(--success)',
-      );
-    } catch {
-      toast('导入失败：不是合法的配置文本', 'var(--danger)');
-    }
-  });
 }
 
-void init();
+void init().catch(() => toast('读取设置失败，请重新打开设置页', 'var(--danger)'));

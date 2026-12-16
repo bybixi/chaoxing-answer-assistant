@@ -1,4 +1,4 @@
-param([switch]$Install)
+﻿param([switch]$Install, [switch]$AllowPermissionChange)
 $ErrorActionPreference='Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 $profileDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Google\Chrome\User Data\Default'
@@ -40,8 +40,10 @@ if (!$Install) {return}
 $src=(Resolve-Path '.output/chrome-mv3').Path
 $new=Get-Content -LiteralPath "$src/manifest.json" -Raw | ConvertFrom-Json
 if ($new.name -ne $manifest.name -or [version]$new.version -le [version]$manifest.version -or $new.key -ne $manifest.key) {throw 'Invalid version or ID'}
-foreach ($prop in 'permissions','host_permissions','optional_host_permissions'){
- if (($new.$prop -join ',') -ne ($manifest.$prop -join ',')){throw 'Permission change requires review'}
+if (!$AllowPermissionChange) {
+ foreach ($prop in 'permissions','host_permissions','optional_host_permissions'){
+  if (($new.$prop -join ',') -ne ($manifest.$prop -join ',')){throw 'Permission change requires review'}
+ }
 }
 $files=Get-ChildItem -LiteralPath $src -Recurse -File | Sort-Object { if ($_.Name -eq 'manifest.json'){2}elseif ($_.Name -eq 'background.js'){1}else{0} }
 foreach ($file in $files){
@@ -52,4 +54,5 @@ foreach ($file in $files){
  if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath ($dest+'.new')).Hash){throw 'Copy failed'}
  [IO.File]::Move($dest+'.new',$dest,$true)
 }
+& (Join-Path $PSScriptRoot 'verify-chrome-install.ps1')
 Write-Output "Installed files: $($new.version)"

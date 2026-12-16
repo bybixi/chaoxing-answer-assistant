@@ -107,7 +107,8 @@ export class Scheduler<T> {
     hooks: SchedulerHooks<T> = {},
   ): Promise<Map<string, TaskRecord<T>>> {
     this.stopped = false;
-    this.abortCtrl = new AbortController();
+    // 并行的 run 共用停止信号，重启后旧任务仍检查自己的信号。
+    if (!this.abortCtrl || this.abortCtrl.signal.aborted) this.abortCtrl = new AbortController();
     const signal = this.abortCtrl.signal;
 
     const results = new Map<string, TaskRecord<T>>();
@@ -121,10 +122,10 @@ export class Scheduler<T> {
 
     // 驱动协程：不断把任务推入并发池
     const driver = (async () => {
-      while (!this.stopped && cursor < sorted.length) {
+      while (!signal.aborted && cursor < sorted.length) {
         const task = sorted[cursor++];
         await this.semaphore.acquire();
-        if (this.stopped) {
+        if (signal.aborted) {
           this.semaphore.release();
           results.get(task.id)!.status = 'skipped';
           continue;
@@ -171,15 +172,12 @@ export class Scheduler<T> {
         return;
       }
 
-      // 2. 滑动窗口限流（可被 stop 立即中断，且返回后二次检查 stopped）
-      await this.limiter.acquire(signal);
-      if (this.stopped || signal.aborted) {
-        record.status = 'skipped';
-        return;
-      }
-
-      // 3. 指数退避重试（仅网络/限流/超时类错误，退避期间可被 stop 中断）
-      const value = await withRetry(task.run, {
+      // 每次实际调用（含退避后的重试）都占用窗口配额。
+      const value = await withRetry(async () => {
+        await this.limiter.acquire(signal);
+        if (signal.aborted) throw new CancelledError();
+        return task.run();
+      }, {
         retries: this.opts.retries,
         baseDelayMs: 1000,
         shouldRetry: isRetryableError,
@@ -204,11 +202,12 @@ export class Scheduler<T> {
       record.error = String((err as Error)?.message ?? err);
       await safeAwait(() => hooks.onTaskFailed?.(task.id, record.error!));
     }
-    hooks.onProgress?.({
+    if (signal.aborted) return;
+    await safeAwait(() => hooks.onProgress?.({
       done: countBy(results, 'done'),
       failed: countBy(results, 'failed'),
       total: results.size,
-    });
+    }));
   }
 }
 
@@ -283,7 +282,19 @@ export async function withRetry<T>(
   for (let attempt = 0; ; attempt++) {
     if (opts.signal?.aborted) throw new CancelledError();
     try {
-      return await fn(attempt);
+      const signal = opts.signal;
+      if (!signal) return await fn(attempt);
+      // 跨进程任务可能无法撤回。停止等待并丢弃迟到的成功或失败。
+      let onAbort!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        onAbort = () => reject(new CancelledError());
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([fn(attempt), cancelled]);
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+      }
     } catch (err) {
       if (err instanceof CancelledError || opts.signal?.aborted) throw err;
       if (attempt >= opts.retries || !opts.shouldRetry(err)) throw err;
@@ -303,12 +314,14 @@ export async function withRetry<T>(
  */
 export function isRetryableError(err: unknown): boolean {
   const name = typeof err === 'object' && err !== null && 'name' in err ? String((err as { name: unknown }).name) : '';
-  if (name === 'TimeoutError' || name === 'AbortError') return true;
-  if (name === 'CancelledError') return false;
+  if (name === 'TimeoutError') return true;
+  if (name === 'CancelledError' || name === 'AbortError') return false;
 
   const msg = String((err as Error)?.message ?? err);
-  if (/(?:^|\bHTTP\s+)(408|429|500|502|503|504|520|522|524)\b/i.test(msg)) return true;
-  if (/network|fetch|timed?\s*out|aborted|ECONN|Failed to fetch/i.test(msg)) return true;
+  const status = msg.match(/(?:^\s*|\bHTTP\s+)([45]\d\d)\b/i);
+  if (status) return /^(408|429|500|502|503|504|520|522|524)$/.test(status[1]);
+  if (/\b(?:AbortError|aborted|cancelled|canceled)\b/i.test(msg)) return false;
+  if (/network|fetch|timed?\s*out|ECONN/i.test(msg)) return true;
   return false;
 }
 

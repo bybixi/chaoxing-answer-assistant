@@ -18,9 +18,12 @@ export type Role = 'work' | 'shell' | 'both' | 'none';
  * 且各自相对自己 iframe 的视口定位）。
  * 浮球必须只存在于顶层文档：它要相对整个窗口定位，也必须唯一。
  */
+const WRAPPER_URL_PATTERN = /\/knowledge\/cards|\/ananas\/modules\/work\b/i;
+
 export function detectRole(): Role {
-  const urlLooksLikeWork = WORK_URL_PATTERN.test(location.href);
-  const hasQuestionDom = !!document.querySelector('.TiMu');
+  const hasQuestionDom = !!document.querySelector('.TiMu, .questionLi');
+  const urlLooksLikeWork =
+    WORK_URL_PATTERN.test(location.href) && !WRAPPER_URL_PATTERN.test(location.href);
   const isWork = urlLooksLikeWork || hasQuestionDom;
   const isTop = window.top === window;
 

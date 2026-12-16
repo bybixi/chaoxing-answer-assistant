@@ -663,6 +663,62 @@ textarea#cfg {
   color: #ffffff;
 }
 
+/* ── 测试版日志 ── */
+#sec-diagnostics .pill-tag {
+  white-space: nowrap;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.diagnostics-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+
+.diagnostics-toolbar .btn-row { margin-top: 0; gap: 6px; }
+.diagnostics-toolbar .btn { padding: 7px 11px; font-size: 12.5px; }
+#diagnostics-status.error, #diagnostics-clear { color: var(--danger); }
+#diagnostics-clear { background: var(--danger-soft); }
+#diagnostics-clear:hover:not(:disabled) { border-color: var(--danger); }
+
+.diagnostics-list {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  max-height: min(420px, 50vh);
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font: 12.5px/1.6 ui-monospace, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.diagnostics-list li {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 16px;
+  padding: 10px 12px;
+}
+
+.diagnostics-list li + li { border-top: 1px solid var(--border); }
+.diagnostics-list li:hover { background: var(--surface-hover); }
+.diagnostics-list time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.diagnostics-list strong { color: var(--text); }
+.diagnostics-list span { grid-column: 2; color: var(--text-secondary); }
+#sec-diagnostics .hint { margin-bottom: 0; }
+
+@media (max-width: 540px) {
+  .diagnostics-list li { grid-template-columns: minmax(0, 1fr); }
+  .diagnostics-list span { grid-column: 1; }
+}
+
 /* ── 底部悬浮保存栏 ── */
 .actionbar {
   position: fixed;

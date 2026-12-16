@@ -1,18 +1,18 @@
 # 智答 · 学习通 AI 答题 & 视频助手
 
-> Chrome 扩展（Manifest V3）· WXT + TypeScript · 无后端 · API Key 只存本机
+> Chrome / Edge 扩展（Manifest V3）· WXT + TypeScript · 无后端 · API Key 只存本机
 >
 > [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-📦 **直接下载安装包**（无需构建）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-v1.1.4-chrome.zip` → 解压后在 `chrome://extensions` 里「加载已解压的扩展程序」。
+📦 **直接下载安装包**（无需构建，Chrome / Edge 通用）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-2.0.2-chrome.zip` → 解压后在 `chrome://extensions`（Edge 为 `edge://extensions`）里「加载已解压的扩展程序」。
 
-📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v1.1.4**）。
+📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v2.0.2**）。
 
 - 安装前请务必打开浏览器的**开发者模式**，否则可能**无法加载**该扩展程序。
 
-自动侦测作业 / 考试页面题目 → 调用**你自己配置的** OpenAI 兼容接口先推导再作答 → 自动回填与读回校验；同时集成标准 HTML5 **课程视频倍速连播与自动切章节助手**。
+自动侦测作业 / 考试页面题目 → 调用**你自己配置的** OpenAI 兼容接口先推导再作答 → 自动回填与读回校验；同时集成标准 HTML5 **课程视频倍速连播、视频中途弹题与章节测验一条龙联动助手**。
 
-**只回填，不点提交**（请核对答案后再自行提交）。
+**默认单独答题只回填、不点提交**（请核对答案后再自行提交）；仅在你主动开启并确认 **「联动 · 视频弹题与章节测验」** 时，才会在全部回填校验通过后自动提交课程弹题与章节测验。
 
 ---
 
@@ -31,7 +31,9 @@
 | 能力 | 说明 |
 |---|---|
 | **两种页面形态自适应** | 逐题渲染页（自动逐题跳转遍历）、整卷铺开页（就地作答，**零跳转**）及章节内嵌作业 iframe 自动识别路由 |
-| **视频连播 & 自动切章节** | 浮球内置「视频助手」页签：支持 `0.5× ~ 2.0×` 倍速、默认静音、同节多视频依次续播、播完自动跳下一个未完成章节（兼容 mooc2 / mooc1） |
+| **视频连播 & 一条龙课程联动** | 浮球内置「视频助手」页签：支持 `0.5× ~ 2.0×` 倍速、默认静音、同节多视频依次续播、自动跳过已完成章节与资料页；开启联动确认后可自动处理**视频中途弹题**与**章节测验**（含跨 frame 确认弹窗、自动判分、未满分且允许时最多重做一次）并无缝衔接下一章 |
+| **防息屏保活 & Edge 深度兼容** | 运行期间自动通过 `chrome.power` + `Screen Wake Lock` 防止超时息屏/休眠；自动关闭课程标签页 `autoDiscardable` 防止 Edge 睡眠标签页冻结，并配合原生 `chrome.alarms` 每 30 秒后台巡检唤醒；停止或关闭页面后立即释放 |
+| **本机运行日志** | 设置页新增「运行日志」分区，支持刷新、导出与清空，严格限制最多 500 条 / 256 KiB，不记录题干、答案、URL 或密钥 |
 | **高精度提示词 & 独立复核** | 强制 JSON 首字段先写 `"reasoning"` 推导再给答案；结合本地校验、带反馈重试、置信度门槛与**单消息独立复核** |
 | **只答当前题** | 补答留空题时不必整卷重跑：翻到那一题点一下即可（同样支持嵌套 iframe 作业页） |
 | **宁空不错** | 把握不足或图片加载不全时直接留空并写明原因，绝不靠纯文本瞎猜 |
@@ -48,15 +50,16 @@
 ```
 ┌──────────── Service Worker（指挥所，跨导航与重启存活）──────────┐
 │  答题 RunState: collect → solve → fill（持久化至 session）     │
-│  视频 TabVideoSession: 多视频队列 / 倍速 / 自动切节状态协调     │
+│  视频 VideoSession: 多视频队列 / 倍速 / 自动切节 / 测验交接     │
+│  保活调度：chrome.power 防息屏 + autoDiscardable + alarms 巡检  │
 │  AI 调度：抓图 → 先推导提示词 → 校验 → 重试 → 独立复核          │
 └─────────┬──────────────────────┬────────────────────┬──────────┘
-          │ WORK_STEP / CMD_*    │ VIDEO_CMD          │ *_STATE 广播
+          │ WORK_STEP / CHAPTER  │ VIDEO_CMD          │ *_STATE 广播
           ▼                      ▼                    ▼
 ┌───────────────────┐  ┌──────────────────┐  ┌───────────────────┐
 │ 答题内容脚本       │  │ 视频播放器脚本    │  │ 浮球指令中心(Top)  │
-│ 考试/整卷/iframe   │  │ 标准 HTML5 控制   │  │ 答题/视频双页签    │
-│ 解析→回填→读回校验 │  │ 遇验证弹窗自动暂停│  │ 深浅主题/进度环/设置│
+│ 考试/整卷/章节测验 │  │ 标准 HTML5 控制   │  │ 答题/视频/联动入口 │
+│ 解析→回填→读回校验 │  │ 视频弹题/验证暂停 │  │ 跨帧弹窗确认/Wake  │
 └───────────────────┘  └──────────────────┘  └───────────────────┘
 ```
 
@@ -66,7 +69,7 @@
 
 ### 方式 A：直接下载发布包（推荐）
 
-去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-v1.1.4-chrome.zip`，解压到任意固定文件夹，然后跳到下面「2. 加载」。
+去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-2.0.2-chrome.zip`（Chrome / Edge 通用），解压到任意固定文件夹，然后跳到下面「2. 加载」。
 
 > ⚠️ 发布包**不含固定公钥**，扩展 ID 由加载目录决定 → **更换文件夹会丢失已保存的配置**。需要固定 ID 见 FAQ；换机/重装可用设置页的导出/导入配置。
 
@@ -76,15 +79,16 @@
 # 环境要求：Node ≥ 20（建议 22 LTS）
 npm install
 
-npm run dev      # 开发模式（输出 .output/chrome-mv3，带热更新）
-npm test         # 单元测试与 happy-dom DOM 回归测试（14 个文件 82 个用例）
-npm run build    # 生产构建
-npm run zip      # 打包发布 zip
+npm run dev         # 开发模式（输出 .output/chrome-mv3，带热更新）
+npm test            # 单元测试与 happy-dom DOM 回归测试（33 个文件 361 个用例）
+npm run test:course # 完整回归产线（类型检查 + 全量单测 + 源码/产物核验 + 隔离 Chrome 冒烟）
+npm run build       # 生产构建
+npm run zip         # 打包发布 zip
 ```
 
 ### 2. 加载
 
-打开 `chrome://extensions` → 打开右上角**开发者模式** → **加载已解压的扩展程序** → 选择 **`.output/chrome-mv3`** 目录（下载发布包的则选解压出来的文件夹）。
+打开 `chrome://extensions`（Edge 为 `edge://extensions`）→ 打开**开发者模式** → **加载已解压的扩展程序** → 选择 **`.output/chrome-mv3`** 目录（下载发布包的则选解压出来的文件夹）。
 
 > ⚠️ 从源码构建时要选构建产物目录 `.output/chrome-mv3`，不是项目根目录（那里才有 `manifest.json`）。
 
@@ -98,8 +102,9 @@ npm run zip      # 打包发布 zip
 | **01 模型与接口** | 支持 DeepSeek / 硅基流动 / 阿里云百炼 / OpenAI 一键预设；填写 `API 地址`、`API Key`、`文本模型名`、`视觉模型名`；支持点击「测试连接」即时验证 |
 | **02 解题策略与准确率** | `最低置信度`（默认 0.6）、`格式校验重试`、开关与强度 `思考模式`、`低置信度自动复核`、`旧版整卷自动开始` |
 | **03 并发与限流调度** | `并发数`（1~10）、`抖动间隔`、`每分钟请求上限`、`网络/限流重试次数` |
-| **04 视频连播助手** | `默认倍速`（0.5×~2.0×，默认 1.5×）、`默认静音播放`、`播完自动切任务点/章节`、`进入学习页自动开始` |
+| **04 视频连播助手** | `默认倍速`（0.5×~2.0×，默认 1.5×）、`默认静音播放`、`播完自动切任务点/章节`、`进入学习页自动开始`、`刷课期间防止屏幕息屏与休眠`（默认开启） |
 | **05 配置备份与迁移** | 一键导出/导入 JSON 配置（导入时自动白名单与范围清洗） |
+| **06 运行日志** | 查看、导出或清空本机运行记录（上限 500 条 / 256 KiB，不含题目、答案或密钥） |
 
 ---
 
@@ -113,7 +118,7 @@ npm run zip      # 打包发布 zip
 | 拖动圆球 | 移动位置，松手**自动吸附到最近一侧边缘**（位置跨页面记忆） |
 | 面板右上角 `◐/☀/☾` / `⚙` / `▸` | 切换主题 / 直达设置页 / 收起为贴边小角标 |
 | **「答题助手」页签** | 点击 **开始整卷** 自动识别逐题/就地/内嵌 iframe 作答；**只答当前题** 精准补答当前可见题；**停止** 即时中断队列 |
-| **「视频助手」页签** | 点击 **开始连播** 按设定倍速播放并自动切换下一任务点/未完成章节；支持面板内快捷切倍速、静音切换与手动 **切换下一节** |
+| **「视频助手」页签** | 点击 **联动 · 视频弹题与章节测验** 一键一条龙刷完视频、视频弹题与章节测验；点击 **仅连播视频** 仅自动播放与切节（不提交题目）；支持面板内快捷切倍速、静音切换与手动 **切换下一节** |
 
 跑完作业/考试后**务必自己核对一遍**，确认无误再手动点击页面提交。
 
@@ -140,11 +145,16 @@ node tools/gen-ext-key.mjs   # 生成密钥对，公钥写入 .keys/public-key.t
 npm run build                # 之后构建出的扩展 ID 就固定了
 ```
 
-### 视频助手
+### 视频助手与课程联动
 
-选择「连播视频 + 自动章节测验」会开启本次联动。确认后，助手可在全部回填成功时提交章节测验。若未满分且平台允许，最多重做一次，可能消耗次数或覆盖成绩。成绩不明时停止。仅在课程允许的情况下使用。
-
-切换标签页后若视频暂停，连播模式会在短时间内尝试恢复。浏览器冻结标签页或禁止后台播放时可能需要手动继续。
+- **普通连播（「仅连播视频」）**：跳过已识别的测验和文档，不自动提交任何题目。开启自动切节后优先播放同页待播视频，再切任务标签和未完成章节。
+- **一条龙联动（「联动 · 视频弹题与章节测验」）**：确认后启动，自动处理视频连播、播放器中途弹出的单选/多选/判断题（题层关闭后继续原视频），以及章节测验（自动识别并回填全部题目，校验通过后自动点击提交及跨 frame 确认弹窗；首轮未满分且平台允许时最多重做一次，完成后自动跳转下一节继续刷课；已完成的测验自动跳过）。仅在课程允许的情况下使用。
+- **跨章恢复与安全守卫**：同一标签页切章重载时可在 2 分钟内自动恢复联动状态；答题与提交期间不会自动重开测验；若出现含「未答 / 漏答 / 扣分」等风险提示的确认框，或存在漏题/验证弹窗时自动拦截并停止。
+- **防息屏保活与 Edge 兼容**：运行期间自动启用 `chrome.power` 防息屏 + `Screen Wake Lock` + Edge 防睡眠标签页（`autoDiscardable: false`）+ `chrome.alarms` 30 秒后台巡检；停止、播完或关闭课程页后自动释放。
+  - 笔记本**合上盖子**或手动锁屏仍会触发系统休眠，挂机时请保持开盖（可调低屏幕亮度省电）。
+  - **Edge 用户**若提示拦截自动播放，请在 `edge://settings/content/mediaAutoplay` 中将 `chaoxing.com` 设为**允许**。
+- **本机运行日志**：设置页「06 运行日志」支持刷新、导出和清空本机运行记录，最多保留 500 条 / 256 KiB，与配置分开保存。
+- **离线模拟回归**：使用 `npm run test:course` 可运行[本地模拟课程测试](docs/course-lab.md)，无需登录学习通或提供模型密钥。
 
 #### Windows 本地更新（可选）
 
@@ -161,9 +171,10 @@ npm run build                # 之后构建出的扩展 ID 就固定了
 ### 自检三步法
 
 ```bash
-npm test                     # 运行全部 81 个单元与 DOM 回归测试
+npm test                     # 运行全部 361 个单元与 DOM 回归测试
 npx tsc --noEmit             # TypeScript 严格类型检查
 node tools/verify-bundle.mjs # 验证构建产物关键逻辑
+npm run test:course          # 完整产线（含隔离 Chrome 4 项端到端冒烟）
 ```
 
 ---
@@ -181,24 +192,34 @@ entrypoints/
     wholePage.ts           # 整卷铺开 / 内嵌 iframe：就地作答（零跳转）
     single.ts              # 只答当前题
     materialize.ts         # 懒渲染催熟（可取消、动态重算高度）
-    video.ts               # HTML5 视频播放器倍速与连播控制
+    video.ts               # HTML5 视频播放器倍速、缓冲等待与连播控制
+    inlineQuestion.ts      # 视频中途弹题 DOM 解析（单选 / 多选 / 判断）
+    inlineQuiz.ts          # 视频弹题自动作答、提交与原片续播
     chapterDom.ts          # mooc2 / mooc1 章节目录与任务点标签解析
-    chapterNav.ts          # 顶层章节跳转控制
-    parse/                 # 页面解析（selectors / exam / legacy）
+    chapterNav.ts          # 顶层章节跳转与任务状态识别
+    chapterFlow.ts         # 课程联动总控（视频 / 弹题 / 测验一条龙循环）
+    chapterQuiz.ts         # 章节测验探测、作答、提交、判分与重做
+    chapterScore.ts        # 章节测验页首、成绩与提交状态解析
+    confirmDialog.ts       # 跨 frame 安全提交 / 重做确认弹窗识别
+    parse/                 # 页面解析（selectors / exam / legacy / images）
     fill/                  # 回填（原生事件 / 单选 / 多选 / 填空 / 富文本）
     ui/floatBall.ts        # 双页签深浅色浮球 UI（Shadow DOM 隔离）
-  options/                 # 控制台设置页（index.html / styles.css / main.ts）
+  options/                 # 控制台设置页（index.html / styles.css / main.ts / diagnostics.ts）
 shared/
   ai/                      # 提示词 / 客户端 / 健壮 JSON 提取 / 校验 / 复核决策 / 重试
   types/                   # 消息协议、题目与设置类型
+  videoSession.ts          # 视频连播会话状态机（SW 持久化 + watchdog 巡检）
+  keepAwake.ts, wakeLock.ts# 系统级 chrome.power 防息屏 + Edge 防睡眠标签页 + Wake Lock
+  courseFlowStore.ts       # 跨章重载短期联动状态交接存储
+  diagnostics.ts           # 本机运行日志（500 条 / 256 KiB 环形淘汰）
   theme.ts, themeResolve.ts# 浅色 / 深色 / 跟随系统主题管理
   settingsSanitize.ts      # 设置保存与导入白名单清洗
   videoUtils.ts            # 视频时长格式化、倍速钳制与验证弹窗检测
   storage.ts, imageFetch.ts, messaging.ts
 scheduler/                 # 并发调度器（支持 AbortController 即时停止）
-tests/                     # Vitest + happy-dom 自动化测试（14 个文件 81 个用例）
-tools/                     # 图标裁剪 / 密钥生成 / 构建核验脚本
-docs/technical-design.md   # 技术设计文档
+tests/                     # Vitest + happy-dom 自动化测试（33 个文件 361 个用例）
+tools/                     # 图标裁剪 / 密钥生成 / 构建核验 / 隔离 Chrome 冒烟脚本
+docs/                      # 技术设计文档与离线课程回归计划
 ```
 
 ---

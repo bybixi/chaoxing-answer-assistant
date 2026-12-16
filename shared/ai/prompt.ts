@@ -65,7 +65,8 @@ export function buildUserPrompt(q: Question): string {
     );
   }
   if (q.type === 'blank') {
-    lines.push(`空位数量：${q.blankCount}（blanks 数组必须严格包含 ${q.blankCount} 个元素）`);
+    const count = q.blankCount > 0 ? q.blankCount : 1;
+    lines.push(`空位数量：${count}（blanks 数组必须严格包含 ${count} 个元素）`);
   }
   if (q.imgUrls.length > 0) {
     lines.push('（本题题干附带图片，图片内容属于解题关键条件，请仔细识图后作答）');
