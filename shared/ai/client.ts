@@ -16,8 +16,16 @@ export { extractJson };
  * 单题一请求 —— 请求短小，天然规避 SW 单次事件 5 分钟上限（设计文档 D1）。
  */
 
-/** 单题最多送几张图（题干 + 选项合计），防止请求体膨胀 */
-const MAX_IMAGES_PER_QUESTION = 6;
+/** 单题最多送几张图（题干 + 选项合计，兼容理科多公式小图），并配合总字节数上限防止请求体膨胀 */
+const MAX_IMAGES_PER_QUESTION = 24;
+/** 单题所有附图合计解码字节上限（12 MB），防止超大高清图撑爆请求体 */
+const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
+
+function estimateDataUrlBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',');
+  const base64Len = comma >= 0 ? dataUrl.length - comma - 1 : dataUrl.length;
+  return Math.ceil((base64Len * 3) / 4);
+}
 
 /** 带标签的图片：让模型知道哪张是题干、哪张属于哪个选项 */
 interface LabeledImage {
@@ -188,9 +196,15 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
   // ★ 题干图与**选项图**都要送 —— 数学公式常常长在选项里。
   const images: LabeledImage[] = [];
   const allPlan = [
-    ...question.imgUrls.map((url) => ({ tag: '题干图片', url })),
+    ...question.imgUrls.map((url, i) => ({
+      tag: question.imgUrls.length > 1 ? `题干图片[图${i + 1}]` : '题干图片',
+      url,
+    })),
     ...question.options.flatMap((o) =>
-      o.imgUrls.map((url) => ({ tag: `选项${o.key}的图片`, url })),
+      o.imgUrls.map((url, i) => ({
+        tag: o.imgUrls.length > 1 ? `选项${o.key}的图片[图${i + 1}]` : `选项${o.key}的图片`,
+        url,
+      })),
     ),
   ];
   const hasAnyImage = allPlan.length > 0;
@@ -206,15 +220,25 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
     const failures: string[] = [];
     const fetched = await fetchImagesAsDataUrls(allPlan.map((p) => p.url), why=>failures.push(why));
     const byUrl = new Map(fetched.map((f) => [f.url, f.dataUrl]));
+    let totalBytes = 0;
     for (const p of allPlan) {
       const dataUrl = byUrl.get(p.url);
-      if (dataUrl) images.push({ tag: p.tag, dataUrl });
+      if (dataUrl) {
+        totalBytes += estimateDataUrlBytes(dataUrl);
+        images.push({ tag: p.tag, dataUrl });
+      }
     }
     // 防护：抓图失败绝不静默降级为纯文本模型瞎猜
     if (images.length < allPlan.length) {
       return {
         answer: null,
         reason: `题目图片加载失败（仅成功 ${images.length}/${allPlan.length} 张）${failures[0] ?? ''}，已留空`,
+      };
+    }
+    if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+      return {
+        answer: null,
+        reason: `题目附图总大小约 ${(totalBytes / 1024 / 1024).toFixed(1)} MB 超过上限 12 MB，为避免超时已留空`,
       };
     }
   }
@@ -225,8 +249,10 @@ export async function solveQuestion(question: Question): Promise<SolveResult> {
     return { answer: null, reason: '页面选项缺失或重复，请检查题目结构' };
   }
   const choiceHint = question.type === 'single'
-    ? '\n本题单选。只在 ' + keys.join('/') + ' 中选一项，selections 必须为仅含一个选项标识的数组。'
-    : '';
+    ? '\n本题单选。请先独立推演并逐项排除，仅在 ' + keys.join('/') + ' 中选唯一最准确的一项，selections 必须为仅含一个选项标识的数组。'
+    : question.type === 'multiple'
+      ? '\n本题多选。请对 ' + keys.join('/') + ' 逐项独立判定正误后，将全部正确选项字母放入 selections 数组。'
+      : '';
   const messages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt() },
     buildUserMessage(buildUserPrompt(question) + choiceHint, images),

@@ -9,7 +9,7 @@ import type { Question } from '../shared/types/question';
 vi.mock('../shared/storage', () => ({
   getSettings: async () => ({
     ...DEFAULT_SETTINGS, apiKey: 'test', apiBase: 'https://example.invalid',
-    model: 'test', retries: 0, validateRetries: 1,
+    model: 'test', visionModel: 'vision-test', retries: 0, validateRetries: 1,
   }),
 }));
 const option = (key: string, text = key) => ({ key, text, imgUrls: [] });
@@ -83,4 +83,45 @@ it('参数不兼容仍可切换风格，复核结论容忍空白', async () => {
   mockResponses(new Response('unsupported parameter: reasoning_effort', { status: 422 }),
     reply('{"answer":"A","confidence":0.2}'), reply('{"verdict":" Correct ","answer":"A","confidence":0.9}'));
   expect((await solveQuestion(q)).answer?.selections).toEqual(['A']);
+});
+
+it('理科多公式题（9 张小图）不再触发旧 6 张上限留空，且超 24 张或超 12 MB 时仍安全拦截', async () => {
+  const tiny = 'data:image/png;base64,iVBORw0KGgo=';
+  const mathQ: Question = {
+    id: 'm7',
+    index: 7,
+    type: 'single',
+    stem: '分布律 [图1] [图2] [图3]',
+    imgUrls: [tiny, tiny + '1', tiny + '2'],
+    options: [
+      { key: 'A', text: 'P(Z=0)=[图1], P(Z=1)=[图2]', imgUrls: [tiny + 'a1', tiny + 'a2'] },
+      { key: 'C', text: 'P(Z=0)=[图1], P(Z=1)=[图2]', imgUrls: [tiny + 'c1', tiny + 'c2'] },
+      { key: 'D', text: 'P(Z=0)=[图1], P(Z=1)=[图2]', imgUrls: [tiny + 'd1', tiny + 'd2'] },
+    ],
+    blankCount: 0,
+  };
+  const fetch = mockResponses(reply(answer('C')));
+  const ok = await solveQuestion(mathQ);
+  expect(ok.answer?.selections).toEqual(['C']);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const body = JSON.parse(String(((fetch.mock.calls[0] as unknown[])[1] as RequestInit).body));
+  expect(body.model).toBe('vision-test');
+  const userContent = body.messages[1].content;
+  expect(userContent[0].text).toContain('题干图片[图1]');
+  expect(userContent[0].text).toContain('选项C的图片[图2]');
+
+  // 超过 24 张时仍安全留空
+  const tooMany: Question = {
+    ...q,
+    imgUrls: Array.from({ length: 25 }, (_, i) => `${tiny}${i}`),
+  };
+  const rejectedCount = await solveQuestion(tooMany);
+  expect(rejectedCount.answer).toBeNull();
+  expect(rejectedCount.reason).toContain('超过上限 24');
+
+  // 总图片体积超过 12 MB 时安全留空
+  const huge = 'data:image/png;base64,' + 'A'.repeat(17 * 1024 * 1024);
+  const rejectedSize = await solveQuestion({ ...q, imgUrls: [huge] });
+  expect(rejectedSize.answer).toBeNull();
+  expect(rejectedSize.reason).toContain('超过上限 12 MB');
 });

@@ -4,9 +4,9 @@
 >
 > [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-📦 **直接下载安装包**（无需构建，Chrome / Edge 通用）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-2.0.3-chrome.zip` → 解压后在 `chrome://extensions`（Edge 为 `edge://extensions`）里「加载已解压的扩展程序」。
+📦 **直接下载安装包**（无需构建，Chrome / Edge 通用）：[Releases → 最新版](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) → 下载 `zhi-da-2.0.4-chrome.zip` → 解压后在 `chrome://extensions`（Edge 为 `edge://extensions`）里「加载已解压的扩展程序」。
 
-📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v2.0.3**）。
+📝 **版本变更记录**：见 [CHANGELOG.md](CHANGELOG.md)（当前最新版 **v2.0.4**）。
 
 - 安装前请务必打开浏览器的**开发者模式**，否则可能**无法加载**该扩展程序。
 
@@ -34,12 +34,12 @@
 | **视频连播 & 一条龙课程联动** | 浮球内置「视频助手」页签：支持 `0.5× ~ 2.0×` 倍速、默认静音、同节多视频依次续播、自动跳过已完成章节与资料页；开启联动确认后可自动处理**视频中途弹题**与**章节测验**（含跨 frame 确认弹窗、自动判分、未满分且允许时最多重做一次）并无缝衔接下一章 |
 | **防息屏保活 & Edge 深度兼容** | 运行期间自动通过 `chrome.power` + `Screen Wake Lock` 防止超时息屏/休眠；自动关闭课程标签页 `autoDiscardable` 防止 Edge 睡眠标签页冻结，并配合原生 `chrome.alarms` 每 30 秒后台巡检唤醒；停止或关闭页面后立即释放 |
 | **本机运行日志** | 设置页新增「运行日志」分区，支持刷新、导出与清空，严格限制最多 500 条 / 256 KiB，不记录题干、答案、URL 或密钥 |
-| **高精度提示词 & 独立复核** | 强制 JSON 首字段先写 `"reasoning"` 推导再给答案；结合本地校验、带反馈重试、置信度门槛与**单消息独立复核** |
+| **高精度提示词 & 独立复核** | 强制 JSON 首字段先写 `"reasoning"`：理科题逐步公式推导与特例/归一化验算、含图题先转写公式再计算、多选逐项表决、判断反例检验；配合本地校验、带反馈重试与交叉验算独立复核 |
 | **只答当前题** | 补答留空题时不必整卷重跑：翻到那一题点一下即可（同样支持嵌套 iframe 作业页） |
 | **宁空不错** | 把握不足或图片加载不全时直接留空并写明原因，绝不靠纯文本瞎猜 |
 | **并发调度** | 并发数、请求间隔随机抖动、每分钟上限、指数退避重试，支持点击「停止」即时中断限流与退避等待 |
 | **状态机在 Service Worker** | 跨页面跳转不丢状态；SW 被回收重启后自动从 `chrome.storage.session` 恢复并续跑未解题目 |
-| **图片题支持** | 配了视觉模型后，题干与**选项**图片（如公式选项）一起转码送模型，且严防防盗链 HTML 伪装成图片 |
+| **多公式图片题深度支持** | 支持单题最多 24 张公式图（12 MB 总体积保护），自动注入行内 `[图1]/[图2]` 定位占位符并在超过 6 张时按题干/选项自动带标拼图，严防防盗链 HTML 伪装成图片 |
 | **全新深浅色 UI & 进度环浮球** | 控制台设置页与页面浮球完整适配**跟随系统 / 浅色 / 深色**三态主题；浮球外圈带实时进度环，支持拖动吸边与收起角标 |
 | **自定义接口按需授权** | 内置常用供应商一键预设与「测试连接」，填写自定义兼容接口保存时自动按需申请对应域名权限 |
 
@@ -69,7 +69,7 @@
 
 ### 方式 A：直接下载发布包（推荐）
 
-去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-2.0.3-chrome.zip`（Chrome / Edge 通用），解压到任意固定文件夹，然后跳到下面「2. 加载」。
+去 [Releases](https://github.com/bybixi/chaoxing-answer-assistant/releases/latest) 下载 `zhi-da-2.0.4-chrome.zip`（Chrome / Edge 通用），解压到任意固定文件夹，然后跳到下面「2. 加载」。
 
 > ⚠️ 发布包**不含固定公钥**，扩展 ID 由加载目录决定 → **更换文件夹会丢失已保存的配置**。需要固定 ID 见 FAQ；换机/重装可用设置页的导出/导入配置。
 
@@ -80,7 +80,7 @@
 npm install
 
 npm run dev         # 开发模式（输出 .output/chrome-mv3，带热更新）
-npm test            # 单元测试与 happy-dom DOM 回归测试（33 个文件 365 个用例）
+npm test            # 单元测试与 happy-dom DOM 回归测试（33 个文件 369 个用例）
 npm run test:course # 完整回归产线（类型检查 + 全量单测 + 源码/产物核验 + 隔离 Chrome 冒烟）
 npm run build       # 生产构建
 npm run zip         # 打包发布 zip

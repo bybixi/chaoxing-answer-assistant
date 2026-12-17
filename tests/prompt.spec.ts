@@ -51,5 +51,31 @@ describe('内置提示词质量检查', () => {
     expect(rp).toContain('"reasoning"');
     expect(rp).toContain('"verdict"');
     expect(rp).toContain('"confidence"');
+    expect(rp).toContain('交叉验算');
+  });
+
+  it('system prompt 覆盖理科逐步推导验算、公式转写、多选逐项判定与判断反例检查', () => {
+    const sys = buildSystemPrompt();
+    expect(sys).toContain('概率之和');
+    expect(sys).toContain('准确转写为文字');
+    expect(sys).toContain('逐一表决');
+    expect(sys).toContain('构造反例');
+  });
+
+  it('含 [图N] 占位符的题目会在 user prompt 中提示按编号还原公式位置', () => {
+    const q: Question = {
+      id: 'q_math',
+      index: 7,
+      type: 'single',
+      stem: 'X的分布律为 [图1] [图2]',
+      imgUrls: ['data:image/png;base64,AAA='],
+      options: [
+        { key: 'A', text: 'P(Z=0)=[图1], P(Z=1)=[图2]', imgUrls: ['data:image/png;base64,BBB='] },
+      ],
+      blankCount: 0,
+    };
+    const prompt = buildUserPrompt(q);
+    expect(prompt).toContain('[图1]/[图2]');
+    expect(prompt).toContain('准确转写图片中的公式');
   });
 });
