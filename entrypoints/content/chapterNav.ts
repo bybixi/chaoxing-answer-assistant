@@ -48,6 +48,11 @@ function inspectCardDocument(doc: Document): 'quiz' | 'document' | null {
     });
     if (!hasUnfinishedVideo && hasUnfinishedQuiz) return 'quiz';
     if (!hasVideo && hasQuiz && !hasUnfinishedQuiz) return 'document';
+    if (hasVideo && !hasUnfinishedVideo && !hasUnfinishedQuiz &&
+        doc.readyState === 'complete' &&
+        !doc.querySelector('.ans-job:not(.ans-job-finished), .ans-attach-ct:not(.ans-job-finished) .ans-job-icon')) {
+      return 'document';
+    }
     if (!hasVideo && !hasQuiz) {
       const hasNonVideoAttachment =
         frames.some(f => /(?:pdf|ppt|doc|book|read|hyperlink|audio)/i.test(f.getAttribute('src') || f.src || '')) ||

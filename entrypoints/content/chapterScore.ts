@@ -25,8 +25,10 @@ export function submitted(text: string) {
   if (stale.test(header.replace(/\s/g,''))) return false;
   return header.split('\n').some(line => {
     // innerText 可能把相邻的行内按钮拼到状态末尾。
-    const status = line.replace(/\s/g,'').replace(/(?:重做|重新作答|重新答题|再做一次|返回课程)$/,'');
-    return /^(?:(?:提交)?状态[:：]?)?(?:作业|测验|章节测验)?(?:已提交|提交成功|已成功提交)(?:[，,。！!]?(?:等待|待)批阅)?[。！!]?$/.test(status);
+    const status = line
+      .replace(/\s/g,'')
+      .replace(/(?:重做|重新作答|重新答题|再做一次|返回课程)(?:[（(]剩余\d+次[）)])?$/,'');
+    return /^(?:(?:提交)?状态[:：]?)?(?:作业|测验|章节测验)?(?:已提交|提交成功|已成功提交|已完成)(?:[，,。！!]?(?:等待|待)批阅)?[。！!]?$/.test(status);
   });
 }
 
@@ -34,7 +36,7 @@ export function readGrade(text: string) {
   const header = paperHeader(text);
   const compact = header.replace(/\s/g,'');
   if (stale.test(compact) || /待批|未批|待评|未评|批阅中|评分中|未出分|未公布/.test(compact)) return;
-  const scores = [...header.matchAll(/(?:^|[\s，,|｜;；])(?:我的得分|总得分|最终成绩|本次得分|得分|成绩|我的成绩)\s*[:：]?\s*(\d+(?:\.\d+)?)(?:\s*分)?(?:\s*[\/／]\s*(\d+(?:\.\d+)?)(?:\s*分)?)?(?!\s*[\/／%％])(?=\s|[，,|｜;；。）)]|重做|重新|再做|$)/g)];
+  const scores = [...header.matchAll(/(?:^|[\s，,|｜;；])(?:我的得分|总得分|总成绩|最终成绩|最终得分|本次成绩|本次得分|作答成绩|得分|成绩|我的成绩)\s*[:：]?\s*(\d+(?:\.\d+)?)(?:\s*分)?(?:\s*[\/／]\s*(\d+(?:\.\d+)?)(?:\s*分)?)?(?!\s*[\/／%％])(?=\s|[，,|｜;；。）)]|重做|重新|再做|$)/g)];
   if (scores.length !== 1) return;
   const score = Number(scores[0][1]);
   const declared = paperMax(header);

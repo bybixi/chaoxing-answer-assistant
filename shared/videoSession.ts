@@ -362,7 +362,8 @@ export class VideoSession {
           return;
         }
       }
-      const nonVideo=!this.frames.size && (status?.kind==='document' || (status?.kind==='quiz' && !this.opts.mixed));
+      const nonVideo=(status?.kind==='document' && ![...this.frames.values()].some(f=>f.ready && !f.finished)) ||
+        (!this.frames.size && status?.kind==='quiz' && !this.opts.mixed);
       if (completed || nonVideo) {
         if (!this.opts.autoNext) return this.finish('当前任务无待播视频，自动切节已关闭');
         if (++this.skips>15 || (status?.key && this.lastKey===status.key))

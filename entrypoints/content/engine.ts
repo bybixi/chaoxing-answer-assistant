@@ -14,8 +14,25 @@ import { watchForQuestions } from './watcher';
 import { parseAllQuestions } from './parse';
 import { fillAnswer } from './fill';
 import { isExamStylePage } from './parse/exam';
+import { readGrade, submitted } from './chapterScore';
 import { runWholePage, stopWholePage } from './wholePage';
 import { solveCurrentQuestion } from './single';
+
+/** 判断当前是否为已提交/已批阅的只读查看页，避免 autoRun 在结果页误触发重跑并把浮球覆盖为「未填入」 */
+export function isReadOnlyReviewPage(): boolean {
+  if (/selectWorkQuestionYiPiYue|\/mooc2\/work\/view\b|\/work\/view\b/i.test(location.pathname)) {
+    return true;
+  }
+  const hasSubmit = Boolean(
+    document.querySelector('input[type=submit], button[type=submit]') ||
+    Array.from(document.querySelectorAll<HTMLElement>('a, button, [role=button], span[onclick], div[onclick]')).some(
+      (el) => /^(提交|提交作业|提交本次作业|提交答案|交卷|提交测验|提交测试|提交练习)$/.test((el.innerText || '').replace(/\s/g, '')),
+    ),
+  );
+  if (hasSubmit) return false;
+  const text = document.body?.innerText || '';
+  return submitted(text) || Boolean(readGrade(text));
+}
 
 /**
  * 引擎（work frame）：侦测 → 抓题 → 调度求解 → 回填 → 广播状态。
@@ -172,17 +189,17 @@ export function startEngine(): void {
   const signal = { stopped: false };
   watchForQuestions(
     () => {
-      if (scheduler || starting || cancelled) return;
+      if (scheduler || starting || cancelled || isReadOnlyReviewPage()) return;
       if (isExamStylePage()) {
         void getSettings().then((s) => {
-          if (!cancelled && s.autoRun && s.enabled) void runWholePage();
+          if (!cancelled && !isReadOnlyReviewPage() && s.autoRun && s.enabled) void runWholePage();
         });
         return;
       }
       collectNow();
       broadcast();
       void getSettings().then((s) => {
-        if (!cancelled && s.autoRun && s.enabled) void runOnce();
+        if (!cancelled && !isReadOnlyReviewPage() && s.autoRun && s.enabled) void runOnce();
       });
     },
     signal,

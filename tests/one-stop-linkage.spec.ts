@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { detectVerificationGate } from '../shared/videoUtils';
 import { detectRole } from '../entrypoints/content/role';
 import { WORK_URL_PATTERN } from '../entrypoints/content/parse/selectors';
-import { paperMax, readGrade } from '../entrypoints/content/chapterScore';
+import { paperMax, readGrade, readPaper, submitted } from '../entrypoints/content/chapterScore';
+import { isReadOnlyReviewPage } from '../entrypoints/content/engine';
 import { isExamStylePage, parseAllExamQuestions } from '../entrypoints/content/parse/exam';
 import { fillExamChoice } from '../entrypoints/content/fill/exam';
 import { taskStatus } from '../entrypoints/content/chapterNav';
@@ -29,6 +30,9 @@ vi.mock('../shared/messaging', () => ({
 vi.mock('../entrypoints/content/wholePage', () => ({
   runWholePage: msgMocks.runWhole,
   stopWholePage: msgMocks.stopWhole,
+}));
+vi.mock('../shared/storage', () => ({
+  getSettings: vi.fn(async () => ({ enabled: true, autoRun: true, concurrency: 2, minGapMs: 0, maxGapMs: 0, maxPerMinute: 60 })),
 }));
 
 afterEach(() => {
@@ -470,5 +474,168 @@ describe('一条龙联动 · 章节测验兼容与已完成跳过', () => {
     const res = await failed;
     expect(res.playing).toBe(false);
     expect(res.reason).toContain('Edge');
+  });
+
+  it('真实学习通已批阅结果页（已完成 + 第1次作答 本次成绩100分 + 重做 (剩余 2 次)）可立即确认并切节', async () => {
+    const real241 = [
+      '章节测验',
+      '已完成',
+      '2.4',
+      '',
+      '题量: 5 满分: 100.0',
+      '',
+      '重做 (剩余 2 次)',
+      '第1次作答 本次成绩100分',
+      '一. 单选题（共5题）',
+    ].join('\n');
+    expect(readPaper(real241)).toEqual({ title: '2.4', count: 5 });
+    expect(paperMax(real241)).toBe(100);
+    expect(readGrade(real241)).toEqual({ score: 100, max: 100 });
+    expect(submitted(real241)).toBe(true);
+
+    // 无重做按钮的 3.1.1 真实批阅页文本
+    const real311 = '章节测验\n已完成\n3.1 练习题\n\n题量: 3 满分: 100.0\n\n第1次作答 本次成绩100分\n一. 单选题（共3题）';
+    expect(readPaper(real311)).toEqual({ title: '3.1练习题', count: 3 });
+    expect(readGrade(real311)).toEqual({ score: 100, max: 100 });
+    expect(submitted(real311)).toBe(true);
+
+    // 负向用例：活跃页未完成/进度文本不得误判为已提交
+    expect(submitted('章节测验\n未完成\n2.4\n题量: 5 满分: 100.0')).toBe(false);
+    expect(submitted('章节测验\n待完成\n2.4\n题量: 5 满分: 100.0')).toBe(false);
+    expect(submitted('章节测验\n已完成 0/5\n2.4\n题量: 5 满分: 100.0')).toBe(false);
+
+    // 刷新后 resumedResult() 应立即返回 complete，不再卡在「等待明确的提交结果」
+    document.body.innerHTML = `
+      <div>章节测验</div>
+      <div>已完成</div>
+      <div>2.4</div>
+      <div>题量: 5 满分: 100.0</div>
+      <a id="retryBtn">重做 (剩余 2 次)</a>
+      <div>第1次作答 本次成绩100分</div>
+    `;
+    registerChapter();
+    const handler = msgMocks.register.mock.calls.findLast(([t]) => t === 'CHAPTER')![1];
+    const resumed = await handler({
+      action: 'result',
+      round: 1,
+      token: 'tok-real',
+      frame: 5,
+      title: '2.4',
+      resume: { count: 5, max: 100 },
+    });
+    expect(resumed).toMatchObject({ status: 'complete', message: '刷新后确认得分 100/100' });
+
+    // probe 直接进入已完成结果页时也识别为 alreadyDone
+    const probed = await handler({ action: 'probe', round: 1, token: 'tok-probe' });
+    expect(probed).toMatchObject({ status: 'complete', alreadyDone: true });
+  });
+
+  it('未满分结果页带「重做 (剩余 2 次)」可触发第2轮重做；剩余0次不重做', async () => {
+    document.body.innerHTML = `
+      <div class="CeYan">
+        <div>2.4</div><div>题量: 1 满分: 100.0</div>
+        <div class="singleQuesId" id="question401"><div class="TiMu" data="0">
+          <div class="Zy_TItle"><span>【单选题】</span><p>测试题</p></div>
+          <ul class="Zy_ulTop">
+            <li onclick="addChoice(this)"><label><span class="num_option" data="A">A</span></label><a class="after">甲</a></li>
+            <li onclick="addChoice(this)"><label><span class="num_option" data="B">B</span></label><a class="after">乙</a></li>
+          </ul>
+          <input type="hidden" id="answer401">
+        </div></div>
+        <button id="submitBtn">提交</button>
+      </div>
+    `;
+    const retryClick = vi.fn();
+    document.querySelector<HTMLButtonElement>('#submitBtn')!.onclick = () => {
+      document.body.innerHTML = `
+        <div>章节测验</div><div>已完成</div><div>2.4</div>
+        <div>题量: 1 满分: 100.0</div>
+        <a id="retryBtn">重做 (剩余 2 次)</a>
+        <div>第1次作答 本次成绩80分</div>
+      `;
+      document.querySelector<HTMLElement>('#retryBtn')!.onclick = retryClick;
+    };
+    msgMocks.runWhole.mockImplementation(async () => {
+      document.querySelector<HTMLInputElement>('#answer401')!.value = 'A';
+      document.querySelector('[data="A"]')!.classList.add('check_answer');
+      return { phase: 'done', total: 1, done: 1, empty: 0, failed: 0 };
+    });
+
+    registerChapter();
+    const handler = msgMocks.register.mock.calls.findLast(([t]) => t === 'CHAPTER')![1];
+    expect((await handler({ action: 'probe', round: 1, token: 'r1' })).status).toBe('ready');
+    expect((await handler({ action: 'solve', round: 1, token: 'r1', frame: 3, title: '2.4' })).status).toBe('ready');
+    await handler({ action: 'submit', round: 1, token: 'r1', frame: 3, title: '2.4' });
+    const res = await handler({ action: 'result', round: 1, token: 'r1', frame: 3, title: '2.4' });
+    expect(res.status).toBe('retry');
+    expect(retryClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('进入仅有已完成视频（ans-job-finished）的标签页可直接识别为 document 并切节，不等待 30 秒超时', async () => {
+    vi.useFakeTimers();
+    const cardDoc = document.implementation.createHTMLDocument('card');
+    Object.defineProperty(cardDoc, 'URL', {
+      value: 'https://mooc1.chaoxing.com/knowledge/cards?courseid=1&knowledgeid=10&num=1',
+      configurable: true,
+    });
+    Object.defineProperty(cardDoc, 'readyState', { value: 'complete', configurable: true });
+    cardDoc.body.innerHTML = `
+      <div class="ans-cc">
+        <div class="ans-attach-ct videoContainer ans-job-finished">
+          <span class="ans-job-icon"></span>
+          <iframe class="ans-insertvideo-online"></iframe>
+        </div>
+      </div>
+    `;
+    document.body.innerHTML = `
+      <ul class="prev_ul"><li id="dct1">1视频</li><li id="dct2" class="active">2其他参考</li></ul>
+      <iframe id="iframe"></iframe>
+    `;
+    const frame = document.querySelector<HTMLIFrameElement>('#iframe')!;
+    Object.defineProperty(frame, 'contentDocument', { value: cardDoc, configurable: true });
+    expect(taskStatus()).toBe('document');
+
+    // 若同卡片还有一个未完成任务点图标，则不得误判为已完成文档
+    cardDoc.querySelector('.ans-cc')!.insertAdjacentHTML(
+      'beforeend',
+      '<div class="ans-attach-ct videoContainer"><span class="ans-job-icon"></span></div>',
+    );
+    expect(taskStatus()).toBe('unknown');
+
+    // VideoSession 收到 status.kind === 'document' 时，即使未就绪视频帧滞留也不触发 30 秒超时，立即切节
+    const navigate = vi.fn(async () => ({ ok: true, message: 'ok' }));
+    const session = new VideoSession(
+      'c1',
+      { active: false, autoNext: true, mixed: true, muted: true, rate: 1.25, completedCount: 0 },
+      {
+        command: vi.fn(async () => ({ ok: true as const, playing: true })),
+        navigate,
+        status: async () => ({ kind: 'document', key: 'k-dct2' }),
+        emit: vi.fn(),
+        save: vi.fn(),
+      },
+    );
+    await session.command({ action: 'start', mixed: true });
+    await session.hello(9, { instance: 'unready-finished', hasVideo: false, alreadyFinished: false });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('isReadOnlyReviewPage 识别只读批阅结果页，防止 autoRun 误跑并覆盖浮球为「未填入」', () => {
+    document.body.innerHTML = `
+      <div>章节测验</div><div>已完成</div><div>2.4</div>
+      <div>题量: 5 满分: 100.0</div>
+      <div>第1次作答 本次成绩100分</div>
+      <div class="TiMu"><div class="Zy_TItle">1. 已批阅题目</div></div>
+    `;
+    expect(isReadOnlyReviewPage()).toBe(true);
+
+    // 正常作答页有提交按钮，不应误判为只读结果页
+    document.body.innerHTML = `
+      <div>章节测验</div><div>2.4</div><div>题量: 5 满分: 100.0</div>
+      <div class="TiMu"><div class="Zy_TItle">1. 待作答题目</div></div>
+      <button>提交</button>
+    `;
+    expect(isReadOnlyReviewPage()).toBe(false);
   });
 });
