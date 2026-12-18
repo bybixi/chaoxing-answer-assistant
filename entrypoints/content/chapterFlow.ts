@@ -159,7 +159,10 @@ export function bindChapter(root: ShadowRoot, busy: () => boolean, options?: Cha
           continue;
         }
         const enteredByTab = tabIsQuiz;
-        const stillOnQuiz = () => !enteredByTab || quizTab();
+        // 同页测验刚提交成功时，平台会立刻给测验容器加 .ans-job-finished 使 taskStatus() 变为 document；
+        // 只要仍在同一章节同一标签页（context() === key），不得把它误判为“切走了任务点”。
+        const stillOnQuiz = (allowFinished = false) =>
+          !enteredByTab || quizTab() || (allowFinished && context() === key && taskStatus() === 'document');
         forceQuiz = false;
         if (seen.has(key)) return stop('本节已处理，已阻止重复提交');
         if (!waiting) {
@@ -226,7 +229,8 @@ export function bindChapter(root: ShadowRoot, busy: () => boolean, options?: Cha
           return false;
         };
         while (alive()) {
-          if (key !== context() || unsafe() || !stillOnQuiz()) return stop('已切换任务或需要验证，已停止');
+          const allowFinished = req.action === 'result';
+          if (key !== context() || unsafe() || !stillOnQuiz(allowFinished)) return stop('已切换任务或需要验证，已停止');
           if (req.action === 'solve') show('第' + req.round + '轮 · ' + (req.round === 2 ? '独立重解中' : '正在作答'));
           let res: Result;
           try {
@@ -242,10 +246,11 @@ export function bindChapter(root: ShadowRoot, busy: () => boolean, options?: Cha
           show(res.message);
           if (res.status === 'end') return stop(res.message);
           if (res.status === 'complete' && req.action === 'result') {
-            advanced = key !== context() || (enteredByTab && !quizTab());
+            advanced = key !== context() || (enteredByTab && !stillOnQuiz(true));
             break;
           }
-          if (key !== context() || !stillOnQuiz()) return stop('任务点已切换，已停止');
+          if (key !== context() || !stillOnQuiz(req.action === 'result' || req.action === 'submit'))
+            return stop('任务点已切换，已停止');
           if ((res.status === 'ready' && req.action !== 'solve' && req.action !== 'retry') ||
               (res.status === 'retry' && (req.action !== 'result' || req.round !== 1)) ||
               res.status === 'complete' || (req.action === 'solve' && res.status !== 'ready'))
@@ -276,11 +281,11 @@ export function bindChapter(root: ShadowRoot, busy: () => boolean, options?: Cha
         await delay();
         if (!alive()) return;
         if (unsafe()) return stop('课程已变更或需人工验证，已停止');
-        if (!advanced && context() === key && stillOnQuiz()) {
+        if (!advanced && context() === key && stillOnQuiz(true)) {
           await checkpoint(false);
           if (!alive()) return;
           if (unsafe()) return stop('课程已变更或需人工验证，已停止');
-          if (context() === key && stillOnQuiz()) {
+          if (context() === key && stillOnQuiz(true)) {
             const nav = await sendToBackground('CHAPTER_NEXT',undefined);
             if (!alive()) return;
             if (!nav.ok && context() === key) return stop(nav.message);
@@ -289,7 +294,7 @@ export function bindChapter(root: ShadowRoot, busy: () => boolean, options?: Cha
         }
         if (!alive()) return;
         if (unsafe()) return stop('课程已变更或需人工验证，已停止');
-        if (context() === key && stillOnQuiz()) return stop('切节未生效，请手动检查');
+        if (context() === key && stillOnQuiz(true)) return stop('切节未生效，请手动检查');
         if (!quizTab()) await play();
       }
     } catch (err) {

@@ -51,13 +51,23 @@ export function startVideoHelper(): void {
   let boundVideo: HTMLVideoElement | null = null;
   let lastPushAt = 0;
   let pending: number | undefined;
+  let errorTimer: number | undefined;
   let attempts = 0;
+  let errorRecoveries = 0;
   let lastHidden = -Infinity;
   let lastBlur = -Infinity;
   let lastInteraction = -Infinity;
   const cancelResume = () => {
     window.clearTimeout(pending);
     pending = undefined;
+    window.clearTimeout(errorTimer);
+    errorTimer = undefined;
+  };
+  const isVisibleErrorModal = () => {
+    const errEl = document.querySelector<HTMLElement>('.vjs-error-display:not(.vjs-hidden)');
+    if (!errEl) return false;
+    const style = getComputedStyle(errEl);
+    return style.display !== 'none' && style.visibility !== 'hidden';
   };
   const interaction = (e: Event) => {
     if (e.isTrusted) {
@@ -155,6 +165,55 @@ export function startVideoHelper(): void {
     }
   };
 
+  const scheduleErrorRecovery = (v: HTMLVideoElement) => {
+    if (!active || away || errorTimer !== undefined || errorRecoveries >= 3 || detectVerificationGate(document)) return;
+    const request = generation;
+    errorTimer = window.setTimeout(async () => {
+      errorTimer = undefined;
+      if (!active || away || request !== generation || v !== boundVideo || !v.isConnected) return;
+      if (detectVerificationGate(document)) {
+        active = false;
+        pushState({ warning: '需要人工验证，已暂停' });
+        return;
+      }
+      const stillBroken = Boolean(v.error) || isVisibleErrorModal();
+      if (!stillBroken) return;
+      errorRecoveries++;
+      manualPaused = false;
+      const radios = Array.from(
+        document.querySelectorAll<HTMLInputElement>('.ans-vjserrdisplay-opt input[type=radio]'),
+      );
+      const alt = radios.find((r) => !r.disabled && !r.checked) ?? radios.find((r) => !r.disabled);
+      if (alt) {
+        const lineName = alt.parentElement?.textContent?.trim() || '备用线路';
+        pushState({ message: `视频网络错误，自动切换${lineName}（第 ${errorRecoveries} 次）…` });
+        alt.click();
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const cur = boundVideo;
+        if (!active || away || request !== generation || !cur?.isConnected || detectVerificationGate(document)) return;
+        if (cur.paused && !cur.ended && !cur.error) {
+          const reason = await tryPlay(cur, () => active && request === generation && cur === boundVideo);
+          if (reason && request === generation) pushState({ message: reason });
+        }
+        return;
+      }
+      if (v.error) {
+        const resumeAt = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+        pushState({ message: `视频网络错误，尝试重新加载（第 ${errorRecoveries} 次）…` });
+        try {
+          v.load();
+          if (resumeAt > 0) v.currentTime = resumeAt;
+        } catch {
+          /* 部分播放器封装不支持直接 load/seek */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!active || away || request !== generation || v !== boundVideo || !v.isConnected) return;
+        const reason = await tryPlay(v, () => active && request === generation && v === boundVideo);
+        if (reason && request === generation) pushState({ message: reason });
+      }
+    }, 800);
+  };
+
   const inline = createInlineQuiz(()=>boundVideo,message=>pushState({message}),async v=>{
     if (!active || away || v!==boundVideo || !v.isConnected || detectVerificationGate(document)) return;
     manualPaused=false;
@@ -185,6 +244,7 @@ export function startVideoHelper(): void {
       if (v.paused || v.ended) return;
       inline.playing();
       manualPaused=false;
+      errorRecoveries=0;
       cancelResume();
       if (active) {
         v.playbackRate = clampVideoRate(targetRate);
@@ -193,13 +253,25 @@ export function startVideoHelper(): void {
       pushState({ message: active ? `正在连播（${v.playbackRate}×）` : '视频播放中' });
     });
 
+    listen('error', () => {
+      if (!active || away) return;
+      manualPaused = false;
+      pushState({ message: '检测到视频网络错误，准备自动切换线路…' });
+      scheduleErrorRecovery(v);
+    });
+
     listen('pause', () => {
       if (v.ended || !v.paused) return;
+      const hasError = Boolean(v.error) || isVisibleErrorModal();
       const interacted=Date.now()-lastInteraction<600;
       const unfocused=typeof document.hasFocus==='function' && !document.hasFocus();
       const bgLike=document.hidden || unfocused;
-      if (active && (interacted || !bgLike)) manualPaused=true;
-      pushState({ message: active ? '视频已暂停' : '已暂停' });
+      if (active && !hasError && (interacted || !bgLike)) manualPaused=true;
+      pushState({ message: hasError ? '检测到视频网络错误，准备自动切换线路…' : active ? '视频已暂停' : '已暂停' });
+      if (hasError) {
+        scheduleErrorRecovery(v);
+        return;
+      }
       if (!active || interacted || pending !== undefined) return;
       inline.scan();
       // A site may pause on blur just before visibilitychange or when user switches windows.
@@ -312,11 +384,13 @@ export function startVideoHelper(): void {
     }
     const {playing,ended,currentTime,duration}=buildState(v);
     const jobDone = isFrameJobFinished();
+    const hasError = Boolean(v.error) || isVisibleErrorModal();
+    if (active && hasError) scheduleErrorRecovery(v);
     const effectivelyEnded = ended || (active && jobDone && v.paused && duration > 0 && currentTime >= duration - 1);
-    if (active && v.paused && !effectivelyEnded) inline.scan();
+    if (active && v.paused && !effectivelyEnded && !hasError) inline.scan();
     return {instance,attached:true,playing,ended:effectivelyEnded,finished:jobDone,currentTime,blocked,quiz:inline.blocked(),
-      ready:v.readyState>=2 && !v.seeking && !v.error && pending===undefined,
-      manualPaused:manualPaused && v.paused && !effectivelyEnded};
+      ready:v.readyState>=2 && !v.seeking && !v.error && !hasError && pending===undefined && errorTimer===undefined,
+      manualPaused:manualPaused && v.paused && !effectivelyEnded && !hasError};
   });
   onMessage('VIDEO_INLINE',async action=>{
     const present=inline.present();
@@ -349,6 +423,7 @@ export function startVideoHelper(): void {
         manualPaused=false;
         cancelResume();
         attempts = 0;
+        errorRecoveries = 0;
         active = true;
         if (typeof cmd.rate === 'number') targetRate = clampVideoRate(cmd.rate);
         if (typeof cmd.muted === 'boolean') targetMuted = cmd.muted;

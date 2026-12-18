@@ -25,7 +25,7 @@ function verification(loaded?: Document|null) {
   return detectVerificationGate(document) || (loaded?.querySelectorAll && detectVerificationGate(loaded));
 }
 
-function inspectCardDocument(doc: Document): 'quiz' | 'document' | null {
+function inspectCardDocument(doc: Document): 'video' | 'quiz' | 'document' | null {
   try {
     const frames = [...doc.querySelectorAll<HTMLIFrameElement>('iframe')];
     const hasVideo = frames.some(f => {
@@ -46,6 +46,7 @@ function inspectCardDocument(doc: Document): 'quiz' | 'document' | null {
       return (/(?:\/work|doHomeWork|dowork|quiz)/i.test(src) || f.classList.contains('ans-insertwork-online')) &&
         !f.closest('.ans-job-finished');
     });
+    if (hasUnfinishedVideo) return 'video';
     if (!hasUnfinishedVideo && hasUnfinishedQuiz) return 'quiz';
     if (!hasVideo && hasQuiz && !hasUnfinishedQuiz) return 'document';
     if (hasVideo && !hasUnfinishedVideo && !hasUnfinishedQuiz &&
@@ -68,25 +69,28 @@ function inspectCardDocument(doc: Document): 'quiz' | 'document' | null {
   return null;
 }
 
+const VIDEO_TITLE_SUFFIX = /(?:讲解|讲评|解析|视频|微课|录像|回放|答疑|示范|演示|操作|习题课|练习课|讨论|导学)$/;
+
 export function taskStatus() {
   const {loaded,loading} = cardState();
   if (verification(loaded)) return 'verification';
   if (loading) return 'unknown';
+  // 卡片实际 DOM 优先于标签标题猜测：避免「3习题讲解」等纯视频页被标题误判为测验。
+  const cardKind = loaded?.querySelectorAll ? inspectCardDocument(loaded) : null;
+  if (cardKind === 'video') return 'unknown';
+  if (cardKind) return cardKind;
   const all = taskTabs(document);
   const tab = all.length ? currentTask(document,all) : pendingTitle(loaded?.querySelectorAll ? loaded : document);
   if (tab) {
     const titles = [tab.title,tab.textContent,tab.querySelector('[title]')?.getAttribute('title')];
     if (titles.some(title=>{
       const compact = title?.replace(/\s/g,'') ?? '';
+      if (!compact || VIDEO_TITLE_SUFFIX.test(compact)) return false;
       return /(?:章节|随堂|课后|单元)?(?:测验|测试|练习|习题)|(?:章节|课后)作业|^(?:\d+(?:\.\d+)*)?作业$/.test(compact);
     })) return 'quiz';
     if (all.length && titles.some(title=>
       /^\s*(?:\d+(?:\.\d+)*\s*)?(?:文档|课件|阅读|阅读材料|讨论|讨论区|PPT|PDF|讲义|学习资料|资料|导读|章节导读|预习|拓展|拓展阅读|小结|纲要)\s*$/i.test(title ?? '')
     )) return 'document';
-  }
-  if (loaded?.querySelectorAll) {
-    const cardKind = inspectCardDocument(loaded);
-    if (cardKind) return cardKind;
   }
   return 'unknown';
 }

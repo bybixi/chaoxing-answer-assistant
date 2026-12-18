@@ -638,4 +638,165 @@ describe('一条龙联动 · 章节测验兼容与已完成跳过', () => {
     `;
     expect(isReadOnlyReviewPage()).toBe(false);
   });
+
+  it('视频触发 MEDIA_ERR_NETWORK 时不误判为手动暂停，并自动点击备用线路（公网2）恢复播放', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = `
+      <video src="/stream.mp4"></video>
+      <div class="vjs-error-display vjs-modal-dialog" style="display:block">
+        <ul class="ans-vjserrdisplay-opts">
+          <li class="ans-vjserrdisplay-opt"><label><input type="radio" name="ans-vjserrdisplay-opt" checked disabled>公网1</label></li>
+          <li class="ans-vjserrdisplay-opt"><label><input id="line2" type="radio" name="ans-vjserrdisplay-opt">公网2</label></li>
+        </ul>
+      </div>
+    `;
+    const v = document.querySelector('video')!;
+    let paused = true;
+    let mediaErr: MediaError | null = null;
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.spyOn(v, 'paused', 'get').mockImplementation(() => paused);
+    vi.spyOn(v, 'readyState', 'get').mockReturnValue(4);
+    vi.spyOn(v, 'error', 'get').mockImplementation(() => mediaErr);
+    const play = vi.spyOn(v, 'play').mockImplementation(async () => {
+      paused = false;
+    });
+    const line2Click = vi.fn(() => {
+      mediaErr = null;
+      document.querySelector('.vjs-error-display')!.classList.add('vjs-hidden');
+    });
+    document.querySelector<HTMLInputElement>('#line2')!.onclick = line2Click;
+
+    startVideoHelper();
+    const cmd = msgMocks.register.mock.calls.findLast(([t]) => t === 'VIDEO_CMD')![1];
+    const probe = msgMocks.register.mock.calls.findLast(([t]) => t === 'VIDEO_PROBE')![1];
+    expect((await cmd({ action: 'start', mixed: true })).playing).toBe(true);
+
+    // 模拟播放中途出现 MEDIA_ERR_NETWORK 并触发 pause + error
+    mediaErr = { code: 2, message: 'PIPELINE_ERROR_READ' } as MediaError;
+    paused = true;
+    v.dispatchEvent(new Event('pause'));
+    v.dispatchEvent(new Event('error'));
+    // 绝不能被误判成用户手动暂停
+    expect((await probe()).manualPaused).toBe(false);
+
+    // 800ms 后自动点击备用线路公网2，2000ms 后自动恢复播放
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(line2Click).toHaveBeenCalledTimes(1);
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(paused).toBe(false);
+  });
+
+  it('同页视频+测验（非测验标题如 2其他参考）提交后卡片变绿翻为 document，不误报切换任务且自动切下一节', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('confirm', () => true);
+
+    const cardDoc = document.implementation.createHTMLDocument('card');
+    Object.defineProperty(cardDoc, 'URL', {
+      value: 'https://mooc1.chaoxing.com/knowledge/cards?courseid=1&knowledgeid=61&num=1',
+      configurable: true,
+    });
+    Object.defineProperty(cardDoc, 'readyState', { value: 'complete', configurable: true });
+    cardDoc.body.innerHTML = `
+      <div class="ans-cc">
+        <div class="ans-attach-ct videoContainer ans-job-finished">
+          <iframe class="ans-insertvideo-online"></iframe>
+        </div>
+        <div id="quizJob" class="ans-attach-ct">
+          <iframe class="ans-insertwork-online"></iframe>
+        </div>
+      </div>
+    `;
+    document.body.innerHTML = `
+      <ul class="prev_ul"><li id="dct1">1</li><li id="dct2" class="active">2其他参考</li></ul>
+      <div class="posCatalog_select posCatalog_active" id="cur61"><a>6.1 总体与样本</a></div>
+      <div class="posCatalog_select" id="cur62"><a>6.2 统计量</a></div>
+      <iframe id="iframe"></iframe>
+    `;
+    const frame = document.querySelector<HTMLIFrameElement>('#iframe')!;
+    Object.defineProperty(frame, 'contentDocument', { value: cardDoc, configurable: true });
+    expect(taskStatus()).toBe('quiz');
+
+    const root = document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' });
+    root.innerHTML = ['chapter-row', 'chapter', 'mixed-note', 'v-start', 'v-stop', 'stop', 'v-next', 'start', 'current']
+      .map((k) => '<button id="zd-' + k + '"></button>')
+      .join('');
+
+    const actions: string[] = [];
+    msgMocks.send.mockImplementation(async (type, p) => {
+      if (type === 'VIDEO_CMD') {
+        actions.push('video:' + p.action);
+        return { ok: true };
+      }
+      if (type === 'CHAPTER') {
+        actions.push('quiz:' + p.action);
+        if (p.action === 'submit') {
+          // 模拟平台提交瞬间给测验容器加上 ans-job-finished，使 taskStatus() 从 quiz 变为 document
+          cardDoc.querySelector('#quizJob')!.classList.add('ans-job-finished');
+          return { status: 'wait', frame: 8, title: '总体与样本--习题', message: '已点击提交' };
+        }
+        if (p.action === 'result') {
+          return { status: 'complete', frame: 8, title: '总体与样本--习题', message: '刷新后确认得分 100/100' };
+        }
+        return { status: 'ready', frame: 8, title: '总体与样本--习题', resume: { count: 4, max: 100 }, message: 'ok' };
+      }
+      if (type === 'CHAPTER_NEXT') {
+        actions.push('next');
+        document.querySelector('#cur61')!.classList.remove('posCatalog_active');
+        document.querySelector('#cur62')!.classList.add('posCatalog_active');
+        Object.defineProperty(cardDoc, 'URL', {
+          value: 'https://mooc1.chaoxing.com/knowledge/cards?courseid=1&knowledgeid=62&num=0',
+          configurable: true,
+        });
+        cardDoc.body.innerHTML = '<div class="ans-cc"><div class="ans-attach-ct"><iframe class="ans-insertvideo-online"></iframe></div></div>';
+        return { ok: true, message: '已切换' };
+      }
+      return {};
+    });
+
+    bindChapter(root, () => false);
+    root.querySelector<HTMLButtonElement>('#zd-chapter')!.click();
+    await vi.advanceTimersByTimeAsync(7000);
+    root.querySelector<HTMLButtonElement>('#zd-v-stop')!.click();
+
+    expect(actions).toEqual([
+      'video:stop',
+      'quiz:probe',
+      'quiz:solve',
+      'quiz:submit',
+      'quiz:result',
+      'next',
+      'video:start',
+      'video:stop',
+    ]);
+  });
+
+  it('「3习题讲解」等讲解视频标签与含未完成视频的卡片不会被误判为章节测验', () => {
+    for (const label of ['3习题讲解', '2例题讲解', '作业讲评', '测验解析', '练习视频', '习题课']) {
+      document.body.innerHTML = `<ul class="prev_ul"><li id="dct3" class="active">${label}</li></ul>`;
+      expect(taskStatus(), `标签「${label}」不应判为 quiz`).toBe('unknown');
+    }
+
+    // 即使标签名叫「章节练习」，若卡片 DOM 已明确有未完成视频 iframe，也必须先按视频处理
+    const cardDoc = document.implementation.createHTMLDocument('card');
+    Object.defineProperty(cardDoc, 'URL', {
+      value: 'https://mooc1.chaoxing.com/knowledge/cards?courseid=1&knowledgeid=63&num=2',
+      configurable: true,
+    });
+    Object.defineProperty(cardDoc, 'readyState', { value: 'complete', configurable: true });
+    cardDoc.body.innerHTML = `
+      <div class="ans-cc">
+        <div class="ans-attach-ct videoContainer">
+          <iframe class="ans-insertvideo-online"></iframe>
+        </div>
+      </div>
+    `;
+    document.body.innerHTML = `
+      <ul class="prev_ul"><li id="dct3" class="active">章节练习</li></ul>
+      <iframe id="iframe"></iframe>
+    `;
+    const frame = document.querySelector<HTMLIFrameElement>('#iframe')!;
+    Object.defineProperty(frame, 'contentDocument', { value: cardDoc, configurable: true });
+    expect(taskStatus()).toBe('unknown');
+  });
 });
